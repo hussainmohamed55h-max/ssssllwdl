@@ -12,7 +12,7 @@ body.light-mode {
     --glass-bg: rgba(255, 255, 255, 0.9);
     --input-bg: #f9f9f9; --border-color: rgba(0,0,0,0.1);
 }
-* { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; touch-action: pan-x pan-y; -webkit-tap-highlight-color: transparent; }
 body { background-color: var(--bg-dark); color: var(--text-light); padding-bottom: 90px; overflow-x: hidden; transition: background-color 0.3s ease, color 0.3s ease; }
 
 .bottom-nav { position: fixed; bottom: 15px; left: 10px; right: 10px; height: 75px; background: transparent; border: none; backdrop-filter: none; display: flex; justify-content: space-around; align-items: center; z-index: 1000; gap: 6px;}
@@ -64,8 +64,9 @@ body { background-color: var(--bg-dark); color: var(--text-light); padding-botto
 .admin-order-handle:active { cursor:grabbing; transform:scale(.98); }
 .admin-order-handle-locked { cursor:not-allowed; opacity:.62; color:var(--text-muted); }
 .admin-product-card { transition:transform .15s ease,opacity .15s ease,box-shadow .15s ease; }
-.admin-product-card.admin-product-dragging { opacity:.76; transform:scale(1.025); border:2px dashed var(--primary-green); box-shadow:0 16px 30px rgba(0,0,0,.28); z-index:20; }
+.admin-product-card.admin-product-dragging { opacity:.76; outline:2px dashed var(--primary-green); outline-offset:-2px; box-shadow:0 16px 30px rgba(0,0,0,.28); z-index:20; }
 body.admin-product-reordering { user-select:none; overscroll-behavior:none; }
+body.admin-product-reordering #tab-products { scroll-behavior:auto; overflow-anchor:none; }
 .product-half-carton-option { display:flex; align-items:center; gap:12px; margin:12px 0 16px; padding:12px; border:1px solid var(--border-color); border-radius:12px; background:var(--input-bg); cursor:pointer; }
 .product-half-carton-option input { width:22px; height:22px; flex:0 0 auto; accent-color:var(--primary-green); }
 .product-half-carton-option span { display:flex; flex-direction:column; gap:3px; text-align:right; }
@@ -120,11 +121,11 @@ body.admin-product-reordering { user-select:none; overscroll-behavior:none; }
 .close-btn { float: left; color: #ff4d4d; font-size: 24px; cursor: pointer; }
 .input-group { margin-bottom: 15px; text-align: right; }
 .input-group label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 5px; }
-.input-group input, .input-group select, .input-group textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-light); outline: none; font-size: 15px; }
+.input-group input, .input-group select, .input-group textarea { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-light); outline: none; font-size: 16px; }
 .input-group input:focus { border: 1px solid var(--primary-green); }
 
 .header-pos { display: flex; gap: 10px; margin-bottom: 15px; }
-.header-pos input { flex: 1; padding: 12px 20px; border-radius: 25px; border: 2px solid var(--primary-green); background: var(--input-bg); color: var(--text-light); outline: none; font-size: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); transition: 0.3s; }
+.header-pos input { flex: 1; padding: 12px 20px; border-radius: 25px; border: 2px solid var(--primary-green); background: var(--input-bg); color: var(--text-light); outline: none; font-size: 16px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); transition: 0.3s; }
 .header-pos input:focus { border-color: var(--text-light); box-shadow: 0 4px 15px rgba(118, 255, 3, 0.3); }
 .cart-icon-btn { position: relative; background: var(--input-bg); padding: 12px 18px; border-radius: 10px; color: var(--primary-green); font-size: 22px; cursor: pointer; border: 1px solid var(--border-color);}
 .cart-badge { position: absolute; top: -5px; right: -5px; background: red; color: white; font-size: 12px; padding: 3px 7px; border-radius: 50%; font-weight: bold;}

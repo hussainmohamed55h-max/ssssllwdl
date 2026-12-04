@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.7.0';
+const APP_VERSION = '6.8.0';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -122,7 +122,7 @@ async function replaceProductsInIndexedDB(products) {
 
 function getAppDataWithoutProducts() {
     const { products, ...appData } = db;
-    return appData;
+    return { ...appData, editingInvoiceId };
 }
 
 function createSyncQueueItem(type, entityId, action, payload) {
@@ -431,13 +431,7 @@ async function sendInvoiceSyncItem(client, item) {
         return client.mutation(invoiceApi.createInvoice, normalizeInvoiceForConvex(item.payload));
     }
     if (item.action === 'update') {
-        const payload = normalizeInvoiceForConvex(item.payload);
-        try {
-            return await client.mutation(invoiceApi.updateInvoice, payload);
-        } catch (error) {
-            if (!String(error && error.message || error).includes('Invoice not found')) throw error;
-            return client.mutation(invoiceApi.createInvoice, payload);
-        }
+        return client.mutation(invoiceApi.updateInvoice, normalizeInvoiceForConvex(item.payload));
     }
     if (item.action === 'delete') {
         return client.mutation(invoiceApi.deleteInvoice, { localId: String(item.payload.localId) });
@@ -595,13 +589,14 @@ async function sendSyncQueueItem(client, item) {
     throw new Error(`Unsupported sync type: ${item.type}`);
 }
 
-async function syncPendingChangesToConvex() {
+async function syncPendingChangesToConvex(watchedInvoiceId) {
     if (!navigator.onLine) return;
     if (syncQueueInProgress) {
         syncRequestedWhileRunning = true;
         return;
     }
     syncQueueInProgress = true;
+    const missingInvoiceIds = new Set();
     try {
         if (!globalThis.CONVEX_URL || !globalThis.convex || !convex.ConvexHttpClient) {
             throw new Error('Convex client is not configured');
@@ -609,6 +604,8 @@ async function syncPendingChangesToConvex() {
         const client = new convex.ConvexHttpClient(globalThis.CONVEX_URL);
         const pendingItems = await getPendingSyncItems();
         for (const item of pendingItems) {
+            const invoiceId = item.type === 'invoice' ? item.payload?.localId : undefined;
+            if (invoiceId && missingInvoiceIds.has(invoiceId)) continue;
             try {
                 const result = await sendSyncQueueItem(client, item);
                 if (item.type === 'invoice' && item.action === 'create') {
@@ -616,6 +613,11 @@ async function syncPendingChangesToConvex() {
                 }
                 await removeSyncQueueItem(item.id);
             } catch (error) {
+                if (invoiceId && item.action === 'update' && String(error?.message || error).includes('Invoice not found')) {
+                    missingInvoiceIds.add(invoiceId);
+                    console.warn('تعديل فاتورة بانتظار توفر الفاتورة الأصلية؛ لم تُنشأ فاتورة جديدة.');
+                    continue;
+                }
                 await incrementSyncQueueRetry(item.id);
                 console.error('تعذرت مزامنة العملية، وستتم إعادة المحاولة لاحقًا.', error);
                 break;
@@ -630,6 +632,7 @@ async function syncPendingChangesToConvex() {
             syncPendingChangesToConvex();
         }
     }
+    return watchedInvoiceId && missingInvoiceIds.has(watchedInvoiceId) ? 'invoice-missing' : undefined;
 }
 
 function syncChangesIfOnline() {
@@ -1223,6 +1226,8 @@ async function loadAppDatabase() {
                 .map(normalizeCustomerForStorage)
                 .filter(customer => customer.name);
             db.cart = savedDb.cart || [];
+            editingInvoiceId = typeof savedDb.editingInvoiceId === 'string' && savedDb.editingInvoiceId
+                ? savedDb.editingInvoiceId : null;
             db.invoices = savedDb.invoices || [];
             db.payments = (savedDb.payments || [])
                 .map(normalizePaymentForStorage)
@@ -1264,6 +1269,8 @@ async function loadAppDatabase() {
     renderCategories(); renderProducts(); renderCustomers(); renderSettlementsTab(); updateCartCustomerSelect(); updateCartUI();
     initializeSaleGridColumns();
     initializeCartRepresentativeName();
+    const draftInvoice = findInvoiceForEdit(editingInvoiceId);
+    if (draftInvoice) loadInvoiceEditFields(draftInvoice);
 }
 
 // دالة لحفظ أي تغيير جديد محلياً فوراً (تم التحديث لـ IndexedDB)
@@ -1281,7 +1288,7 @@ function saveLocal() {
 }
 
 let activeCategoryFilter = 'الكل'; // متغير لتتبع الفئة المحددة
-let editingInvoiceId = null; // رقم محلي فريد أو رقم قديم لتتبع الفاتورة قيد التعديل
+let editingInvoiceId = null; // المعرّف الثابت للفاتورة قيد التعديل
 const CART_REPRESENTATIVE_NAME_KEY = 'pos_representative_name';
 const SALE_GRID_COLUMNS_STORAGE_KEY = 'pos_sale_grid_columns';
 
@@ -2020,7 +2027,19 @@ previewBox.addEventListener('touchstart', e => {
         e.preventDefault(); 
     }
 }, {passive: false});
+function preventAppZoom(event) {
+    if (event.cancelable) event.preventDefault();
+}
+
+// WebKit can dispatch pinch gestures even when the viewport disallows zoom.
+document.addEventListener('gesturestart', preventAppZoom, { passive: false });
+document.addEventListener('gesturechange', preventAppZoom, { passive: false });
 document.addEventListener('touchmove', e => {
+    if (e.touches.length > 1) {
+        endDrag();
+        preventAppZoom(e);
+        return;
+    }
     if(isDraggingImg && e.touches.length === 1) {
         doDrag(e.touches[0].clientX, e.touches[0].clientY);
     }
@@ -2330,13 +2349,40 @@ async function saveAdminProductOrder() {
 function moveAdminProductCard(event) {
     if (!adminProductDragState || event.pointerId !== adminProductDragState.pointerId) return;
     event.preventDefault();
+    adminProductDragState.x = event.clientX;
+    adminProductDragState.y = event.clientY;
+}
 
-    if (event.clientY < 100) window.scrollBy(0, -20);
-    if (event.clientY > window.innerHeight - 110) window.scrollBy(0, 20);
+function updateAdminProductDrag(timestamp) {
+    const state = adminProductDragState;
+    if (!state) return;
+    const { tab, card: dragged, x, y } = state;
+    if (!dragged.isConnected || !tab.classList.contains('active')) {
+        cancelAdminProductDrag();
+        return;
+    }
+    const elapsed = state.lastFrame == null ? 16 : Math.min(timestamp - state.lastFrame, 32);
+    state.lastFrame = timestamp;
+    state.frame = requestAnimationFrame(updateAdminProductDrag);
+    if (!state.started && Math.hypot(x - state.startX, y - state.startY) < 6) return;
+    state.started = true;
 
-    const dragged = adminProductDragState.card;
-    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest('.admin-product-card');
+    const rect = tab.getBoundingClientRect();
+    const top = Math.max(0, rect.top);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+    const edge = Math.min(88, (bottom - top) / 4);
+    if (edge <= 0) return;
+    const speed = y < top + edge ? -Math.min(1, (top + edge - y) / edge)
+        : y > bottom - edge ? Math.min(1, (y - bottom + edge) / edge) : 0;
+    const beforeScroll = tab.scrollTop;
+    if (speed) tab.scrollTop += Math.sign(speed) * Math.max(1, Math.round(Math.abs(speed) * elapsed * 0.65));
+    if (x === state.hitX && y === state.hitY && beforeScroll === tab.scrollTop) return;
+    state.hitX = x;
+    state.hitY = y;
+
+    const target = document.elementFromPoint(x, Math.max(top + 2, Math.min(y, bottom - 2)))?.closest('.admin-product-card');
     if (!target || target === dragged || target.parentElement !== dragged.parentElement) return;
+    if (target.querySelector('.admin-order-handle-locked')) return;
 
     const cards = [...dragged.parentElement.querySelectorAll('.admin-product-card')];
     if (cards.indexOf(dragged) < cards.indexOf(target)) target.after(dragged);
@@ -2346,38 +2392,65 @@ function moveAdminProductCard(event) {
 
 function finishAdminProductDrag(event) {
     if (!adminProductDragState || event.pointerId !== adminProductDragState.pointerId) return;
-    const { card, handle, moved } = adminProductDragState;
-    try {
-        if (handle.hasPointerCapture?.(event.pointerId)) handle.releasePointerCapture(event.pointerId);
-    } catch (error) {
-        // قد ينتهي التقاط المؤشر تلقائياً في بعض الأجهزة.
+    if (event.type === 'pointerup') {
+        moveAdminProductCard(event);
+        cancelAnimationFrame(adminProductDragState.frame);
+        updateAdminProductDrag(performance.now());
     }
+    endAdminProductDrag(event.type === 'pointerup');
+}
+
+function cancelAdminProductDrag() {
+    endAdminProductDrag(false);
+}
+
+function endAdminProductDrag(commit) {
+    const state = adminProductDragState;
+    if (!state) return;
+    const { tab, card, grid, nextCard, pointerId, moved, needsRender } = state;
+    adminProductDragState = null;
+    cancelAnimationFrame(state.frame);
     window.removeEventListener('pointermove', moveAdminProductCard);
     window.removeEventListener('pointerup', finishAdminProductDrag);
     window.removeEventListener('pointercancel', finishAdminProductDrag);
+    window.removeEventListener('blur', cancelAdminProductDrag);
+    tab.removeEventListener('lostpointercapture', finishAdminProductDrag);
+    try {
+        if (tab.hasPointerCapture?.(pointerId)) tab.releasePointerCapture(pointerId);
+    } catch {
+        // The browser may have already ended the pointer interaction.
+    }
     card.classList.remove('admin-product-dragging');
     document.body.classList.remove('admin-product-reordering');
-    adminProductDragState = null;
-    if (moved) saveAdminProductOrder();
+    if (!commit && moved && card.parentElement === grid) {
+        grid.insertBefore(card, nextCard?.parentElement === grid ? nextCard : null);
+    }
+    if (commit && moved && card.nextElementSibling !== nextCard) saveAdminProductOrder();
+    if (needsRender) renderProducts();
 }
 
-function startAdminProductDrag(event, productId) {
+function startAdminProductDrag(event) {
+    if (adminProductDragState || event.isPrimary === false) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     const handle = event.currentTarget;
     const card = handle.closest('.admin-product-card');
-    if (!card) return;
+    const tab = card?.closest('#tab-products');
+    if (!tab || handle.disabled) return;
 
     event.preventDefault();
     event.stopPropagation();
     adminProductDragState = {
         pointerId: event.pointerId,
-        productId: String(productId),
+        tab,
         card,
-        handle,
+        grid: card.parentElement,
+        nextCard: card.nextElementSibling,
+        startX: event.clientX, x: event.clientX,
+        startY: event.clientY, y: event.clientY,
         moved: false
     };
     try {
-        handle.setPointerCapture?.(event.pointerId);
+        tab.setPointerCapture?.(event.pointerId);
     } catch (error) {
         // تستمر مستمعات النافذة بالسحب حتى دون التقاط المؤشر.
     }
@@ -2386,6 +2459,9 @@ function startAdminProductDrag(event, productId) {
     window.addEventListener('pointermove', moveAdminProductCard, { passive: false });
     window.addEventListener('pointerup', finishAdminProductDrag);
     window.addEventListener('pointercancel', finishAdminProductDrag);
+    window.addEventListener('blur', cancelAdminProductDrag);
+    tab.addEventListener('lostpointercapture', finishAdminProductDrag);
+    adminProductDragState.frame = requestAnimationFrame(updateAdminProductDrag);
 }
 
 let activeProductSearch = '';
@@ -2408,6 +2484,10 @@ function filterSaleProducts(value) {
 }
 
 function renderProducts() {
+    if (adminProductDragState) {
+        adminProductDragState.needsRender = true;
+        return;
+    }
     const posGrid = document.getElementById('pos-products-grid');
     const adminGrid = document.getElementById('admin-products-grid');
     const lockedProductsCount = db.products.filter(product => product.isHidden === true).length;
@@ -2475,7 +2555,7 @@ function renderProducts() {
                 </div>
                 ${isLocked
                     ? '<button type="button" class="admin-order-handle admin-order-handle-locked" disabled><i class="fas fa-lock"></i><span>المنتج مقفل</span></button>'
-                    : `<button type="button" class="admin-order-handle" aria-label="اسحب لترتيب المنتج" onpointerdown="startAdminProductDrag(event, '${p.id}')"><i class="fas fa-grip-lines"></i><span>اسحب للترتيب</span></button>`}
+                    : `<button type="button" class="admin-order-handle" aria-label="اسحب لترتيب المنتج" onpointerdown="startAdminProductDrag(event)"><i class="fas fa-grip-lines"></i><span>اسحب للترتيب</span></button>`}
             </div>`;
 
     });
@@ -2526,7 +2606,7 @@ function getProductCartActionsHtml(product) {
             <span class="cart-qty-value" onclick="editQtyById(${product.id})">${cartItem.qty}</span>
             <button class="btn-3d btn-blue product-qty-button" onclick="changeQtyById(${product.id}, 1)" aria-label="زيادة الكمية">+</button>
         </div>
-        <input type="text" placeholder="ملاحظة (اختياري)..." value="${cartItem.note || ''}" onchange="updateItemNote(${product.id}, this.value)" style="width: 100%; margin-top: 8px; padding: 6px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-light); text-align: center; font-size: 12px; outline: none; transition: 0.3s;" onfocus="this.style.borderColor='var(--primary-green)'" onblur="this.style.borderColor='var(--border-color)'">`;
+        <input type="text" placeholder="ملاحظة (اختياري)..." value="${cartItem.note || ''}" onchange="updateItemNote(${product.id}, this.value)" style="width: 100%; margin-top: 8px; padding: 6px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-light); text-align: center; font-size: 16px; outline: none; transition: 0.3s;" onfocus="this.style.borderColor='var(--primary-green)'" onblur="this.style.borderColor='var(--border-color)'">`;
 }
 
 function getHalfCartonToggleHtml(product, cartItem) {
@@ -3540,9 +3620,11 @@ async function saveOrderAndShowDetails(options = {}) {
         warnMissingRepresentativeName();
         return;
     }
-    const editingInvoice = editingInvoiceId
-        ? db.invoices.find(invoice => invoiceMatchesReference(invoice, editingInvoiceId))
-        : null;
+    const editingInvoice = findInvoiceForEdit(editingInvoiceId);
+    if (editingInvoiceId && !editingInvoice) {
+        customAlert('لم يتم العثور على الفاتورة الأصلية. لم تُنشأ فاتورة ثانية وبقيت السلة كما هي.');
+        return;
+    }
     if (editingInvoice && invoiceRepresentativeNameChanged(editingInvoice, representativeName) && !options.representativeChangeAuthorized) {
         requestInvoiceRepresentativeChangeAuthorization(() => saveOrderAndShowDetails({ representativeChangeAuthorized: true }));
         return;
@@ -3577,26 +3659,18 @@ async function saveOrderAndShowDetails(options = {}) {
 
     let order;
     let queueAction = 'create';
-    if (editingInvoiceId) {
-        let existingIndex = db.invoices.findIndex(invoice => invoiceMatchesReference(invoice, editingInvoiceId));
-        if (existingIndex !== -1) {
-            queueAction = 'update';
-            order = db.invoices[existingIndex];
-            order.localId = order.localId || createInvoiceLocalId();
-            order.customer = custName;
-            order.representativeName = representativeName;
-            if (customerLocalId) order.customerLocalId = customerLocalId;
-            else delete order.customerLocalId;
-            order.phone = custPhone;
-            order.status = status;
-            order.statusColor = statusColor;
-            order.total = total;
-            order.items = [...db.cart];
-        } else {
-            let orderId = db.invoices.length > 0 ? Math.max(...db.invoices.map(i => parseInt(i.id) || 1000)) + 1 : 1000;
-            order = { localId: createInvoiceLocalId(), id: orderId, customer: custName, ...(customerLocalId ? { customerLocalId } : {}), representativeName, phone: custPhone, date: dateString, time: timeString, status: status, statusColor: statusColor, total: total, createdAt: Date.now(), items: [...db.cart] };
-            db.invoices.push(order);
-        }
+    if (editingInvoice) {
+        queueAction = 'update';
+        order = editingInvoice;
+        order.customer = custName;
+        order.representativeName = representativeName;
+        if (customerLocalId) order.customerLocalId = customerLocalId;
+        else delete order.customerLocalId;
+        order.phone = custPhone;
+        order.status = status;
+        order.statusColor = statusColor;
+        order.total = total;
+        order.items = [...db.cart];
         editingInvoiceId = null;
     } else {
         let orderId = db.invoices.length > 0 ? Math.max(...db.invoices.map(i => parseInt(i.id) || 1000)) + 1 : 1000;
@@ -3605,10 +3679,11 @@ async function saveOrderAndShowDetails(options = {}) {
     }
     
     db.cart = [];
+    let syncResult;
 
     try {
         await saveAppDataAndQueueOperation('invoice', order.id, queueAction, order);
-        if (navigator.onLine) await syncPendingChangesToConvex();
+        if (navigator.onLine) syncResult = await syncPendingChangesToConvex(queueAction === 'update' ? order.localId : undefined);
     } catch (error) {
         db.invoices = previousInvoices;
         db.cart = previousCart;
@@ -3624,7 +3699,9 @@ async function saveOrderAndShowDetails(options = {}) {
     clearCustomerNameWarning();
     closeModal('cartModal');
     showOrderDetails(order);
-    if (!navigator.onLine) {
+    if (syncResult === 'invoice-missing') {
+        customAlert('حُفظ التعديل محلياً فقط. الفاتورة الأصلية غير موجودة في المزامنة، ولم تُنشأ فاتورة ثانية.');
+    } else if (!navigator.onLine) {
         customAlert('تم حفظ العملية محليًا وستتم مزامنتها لاحقًا.');
     }
 }
@@ -3694,9 +3771,28 @@ function formatInvoiceQuantity(quantity) {
     return Number(quantity || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
 }
 
+function formatInvoiceItemNameHtml(value) {
+    const name = invoicePdfText(value);
+    // A mixed Arabic/Latin text range can break into individual glyphs in the PDF canvas.
+    const packSize = /[0-9٠-٩۰-۹]+(?:[x×][0-9٠-٩۰-۹]+)*(?:[x×](?![a-z0-9٠-٩۰-۹]))|[0-9٠-٩۰-۹]+(?:[x×][0-9٠-٩۰-۹]+)+/gi;
+    let html = '';
+    let cursor = 0;
+    for (const match of name.matchAll(packSize)) {
+        const start = match.index;
+        if (start > 0 && /[a-z0-9]/i.test(name[start - 1])) continue;
+        const before = name.slice(cursor, start);
+        html += escapeInvoiceHtml(before);
+        if (before) html += ' ';
+        html += `<span class="invoice-pack-size" dir="ltr">${escapeInvoiceHtml(match[0])}</span>`;
+        cursor = start + match[0].length;
+        if (cursor < name.length) html += ' ';
+    }
+    return html + escapeInvoiceHtml(name.slice(cursor));
+}
+
 function buildInvoiceRowsHtml(order) {
     return (Array.isArray(order.items) ? order.items : []).map((item, index) => {
-        const name = escapeInvoiceHtml(item.name);
+        const name = formatInvoiceItemNameHtml(item.name);
         const halfCarton = isInvoiceItemHalfCarton(item) ? '<br><strong>نصف كارتون</strong>' : '';
         const note = item.note ? `<br><span class="invoice-item-note">${escapeInvoiceHtml(item.note)}</span>` : '';
         const price = Number(item.price || 0);
@@ -3705,7 +3801,21 @@ function buildInvoiceRowsHtml(order) {
     }).join('');
 }
 
+function getInvoicePdfCustomer(order) {
+    if (order.customerLocalId) {
+        return db.customers.find(customer => String(customer.localId) === String(order.customerLocalId));
+    }
+    // Older invoices have no customer ID; avoid showing another customer's contact details.
+    const nameKey = normalizeCustomerNameKey(order.customer);
+    if (!nameKey) return undefined;
+    const matches = db.customers.filter(customer => normalizeCustomerNameKey(customer.name) === nameKey);
+    return matches.length === 1 ? matches[0] : undefined;
+}
+
 function buildInvoiceSheetHtml(order) {
+    const customer = getInvoicePdfCustomer(order);
+    const address = escapeInvoiceHtml(customer?.address);
+    const phone = escapeInvoiceHtml(customer?.phone);
     return `
         <main class="invoice-sheet" id="invoiceShareSource">
             <div class="header-info">
@@ -3717,7 +3827,11 @@ function buildInvoiceSheetHtml(order) {
             <hr>
             <h2>فاتورة مبيعات</h2>
             <div class="invoice-meta"><div><strong>رقم الفاتورة:</strong> ${escapeInvoiceHtml(order.id)}</div><div><strong>التاريخ:</strong> ${escapeInvoiceHtml(order.date)} - ${escapeInvoiceHtml(order.time)}</div></div>
-            <div class="invoice-customer"><strong>العميل:</strong> ${escapeInvoiceHtml(order.customer)}</div>
+            <div class="invoice-customer">
+                <div><strong>العميل:</strong> ${escapeInvoiceHtml(order.customer)}</div>
+                ${address ? `<div class="invoice-customer-details"><strong>عنوان الزبون:</strong> ${address}</div>` : ''}
+                ${phone ? `<div class="invoice-customer-details"><strong>رقم الزبون:</strong> <span class="invoice-pack-size" dir="ltr">${phone}</span></div>` : ''}
+            </div>
             <table><thead><tr><th>ت</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead><tbody>${buildInvoiceRowsHtml(order)}</tbody></table>
             <div class="invoice-summary">
                 <h3 class="invoice-quantity-total">إجمالي الكميات: ${formatInvoiceQuantity(getInvoiceTotalQuantity(order))}</h3>
@@ -3749,11 +3863,13 @@ function buildInvoicePreviewHtml(order) {
             hr{border:0; border-top:2px dashed #ddd; margin:20px 0;}
             h2{text-align:center;}
             .invoice-meta{display:flex; justify-content:space-between; gap:12px; margin-top:10px;}
-            .invoice-customer{margin-top:10px;}
+            .invoice-customer{margin-top:10px; overflow-wrap:anywhere;}
+            .invoice-customer-details{margin-top:5px;}
             table{width:100%; border-collapse:collapse; margin-top:20px; text-align:center; table-layout:auto;}
             th{background:#f2f2f2; border:1px solid #ddd; padding:10px;}
             td{border:1px solid #ddd; padding:8px; overflow-wrap:anywhere;}
             .invoice-item-note{font-size:11px; color:#555;}
+            .invoice-pack-size{white-space:nowrap; unicode-bidi:isolate;}
             .invoice-summary{display:flex; justify-content:space-between; align-items:center; gap:16px; margin-top:20px;}
             .invoice-summary h3{margin:0;}
             .invoice-quantity-total{text-align:right;}
@@ -3955,6 +4071,11 @@ function shareWhatsApp(order) {
     window.open(url, '_blank');
 }
 
+function findInvoiceForEdit(localId) {
+    if (!localId) return null;
+    return db.invoices.find(invoice => invoice.localId === localId && !invoice.isDeleted && !invoice.isHiddenFromLedger) || null;
+}
+
 function invoiceMatchesReference(invoice, reference) {
     const normalizedReference = String(reference ?? '');
     if (invoice && invoice.localId && String(invoice.localId) === normalizedReference) return true;
@@ -3989,31 +4110,36 @@ function deleteInvoice(invoiceReference) {
     });
 }
 
+function loadInvoiceEditFields(inv) {
+    document.getElementById('cart-customer-input').value = inv.customer;
+    clearCustomerNameWarning();
+    const representativeInput = document.getElementById('cart-representative-input');
+    if (representativeInput) representativeInput.value = inv.representativeName || getSavedRepresentativeName();
+    clearRepresentativeNameWarning();
+
+    document.querySelectorAll('.payment-btn').forEach(button => {
+        const isActive = button.getAttribute('data-status') === inv.status;
+        button.classList.toggle('active', isActive);
+        button.style.background = isActive ? button.getAttribute('data-color') : 'var(--input-bg)';
+        button.style.color = isActive ? (inv.status === 'واصل' ? '#000' : '#fff') : 'var(--text-light)';
+    });
+}
+
 function editInvoice(invoiceReference) {
-    let inv = db.invoices.find(invoice => invoiceMatchesReference(invoice, invoiceReference));
-    if (!inv) return;
-    
+    if (!findInvoiceForEdit(invoiceReference)) {
+        customAlert('لا يمكن تحديد الفاتورة الأصلية بأمان. لم يتم بدء التعديل.');
+        return;
+    }
     customPrompt("تعديل هذه الفاتورة سيقوم بمسح السلة الحالية. هل أنت متأكد؟ (نعم/لا)", "نعم", function(val) {
-        if(val === 'نعم') {
+        if (val === 'نعم') {
+            const inv = findInvoiceForEdit(invoiceReference);
+            if (!inv) {
+                customAlert('لم يتم العثور على الفاتورة الأصلية. لم تتغير السلة.');
+                return;
+            }
             db.cart = JSON.parse(JSON.stringify(inv.items));
-            editingInvoiceId = inv.localId || inv.id;
-            
-            document.getElementById('cart-customer-input').value = inv.customer;
-            clearCustomerNameWarning();
-            const representativeInput = document.getElementById('cart-representative-input');
-            if (representativeInput) representativeInput.value = inv.representativeName || getSavedRepresentativeName();
-            clearRepresentativeNameWarning();
-            
-            document.querySelectorAll('.payment-btn').forEach(b => { 
-                b.classList.remove('active'); 
-                b.style.background = 'var(--input-bg)'; 
-                b.style.color = 'var(--text-light)'; 
-                if (b.getAttribute('data-status') === inv.status) {
-                    b.classList.add('active');
-                    b.style.background = b.getAttribute('data-color');
-                    b.style.color = (b.getAttribute('data-status') === 'واصل') ? '#000' : '#fff';
-                }
-            });
+            editingInvoiceId = inv.localId;
+            loadInvoiceEditFields(inv);
 
             saveLocal();
             updateCartUI();
@@ -4051,7 +4177,7 @@ function openLedger(name, custId) {
             <div class="invoice-row">
                 <div><strong>فاتورة #${inv.id}</strong><br><span style="font-size: 12px; color: var(--text-muted);">${inv.date} ${inv.time}${representativeLabel} - ${inv.status}</span></div>
                 <div style="display: flex; gap: 10px;">
-                    <button class="btn-3d btn-blue" style="padding: 8px;" onclick="editInvoice(decodeURIComponent('${invoiceReference}'))"><i class="fas fa-pen"></i></button>
+                    <button class="btn-3d btn-blue" style="padding: 8px;" onclick="editInvoice(decodeURIComponent('${encodeURIComponent(inv.localId || '')}'))"><i class="fas fa-pen"></i></button>
                     <button class="btn-3d btn-blue" style="padding: 8px;" onclick="exportToPDF(${JSON.stringify(inv).replace(/"/g, '&quot;')})"><i class="fas fa-file-pdf"></i></button>
                     <button class="btn-3d" style="padding: 8px; background:#25D366;" onclick="shareWhatsApp(${JSON.stringify(inv).replace(/"/g, '&quot;')})"><i class="fab fa-whatsapp"></i></button>
                     <button class="btn-3d" style="padding: 8px; background:#e60000; color:white;" onclick="deleteInvoice(decodeURIComponent('${invoiceReference}'))"><i class="fas fa-trash"></i></button>

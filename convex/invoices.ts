@@ -78,9 +78,15 @@ export const updateInvoice = mutation({
     if (!existing) {
       throw new Error("Invoice not found");
     }
-    if (existing.isDeleted === true) return existing._id;
+    if (existing.isDeleted === true) throw new Error("Invoice not found");
 
-    await ctx.db.replace(existing._id, { ...args, id: existing.id });
+    await ctx.db.replace(existing._id, {
+      ...args,
+      id: existing.id,
+      date: existing.date,
+      time: existing.time,
+      createdAt: existing.createdAt ?? existing._creationTime,
+    });
     return existing._id;
   },
 });
