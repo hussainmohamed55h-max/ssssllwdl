@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.8.2';
+const APP_VERSION = '6.9.0';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -2298,9 +2298,58 @@ function applyProductOrderToSalesGrid() {
     });
 }
 
+function updateAdminProductPositionLabels(grid) {
+    grid.querySelectorAll('.admin-product-card').forEach((card, index) => {
+        const number = card.querySelector('.admin-product-position');
+        if (!number) return;
+        number.textContent = String(index + 1);
+        number.setAttribute('aria-label', `ترتيب المنتج: ${index + 1}`);
+    });
+}
+
+function getMovableAdminProductCards(grid) {
+    return [...grid.querySelectorAll('.admin-product-card')]
+        .filter(card => !card.querySelector('.admin-order-handle-locked'));
+}
+
+function requestAdminProductPosition(button) {
+    if (adminProductDragState) return;
+    const grid = document.getElementById('admin-products-grid');
+    const selected = button.closest('.admin-product-card');
+    if (!grid || selected?.parentElement !== grid) return;
+    const productId = selected.dataset.productId;
+    const cards = getMovableAdminProductCards(grid);
+    const currentPosition = cards.indexOf(selected) + 1;
+    if (currentPosition < 1 || cards.length < 2) return;
+
+    customPrompt(`الترتيب الحالي: ${currentPosition}. النقل إلى رقم (من 1 إلى ${cards.length}):`, '', value => {
+        if (adminProductDragState) return;
+        const currentCards = getMovableAdminProductCards(grid);
+        const card = currentCards.find(item => item.dataset.productId === productId);
+        if (!card) {
+            customAlert('المنتج غير متاح للترتيب الآن.');
+            return;
+        }
+        const input = String(value).trim().replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) & 15));
+        const position = /^\d+$/.test(input) ? Number(input) : 0;
+        if (!Number.isSafeInteger(position) || position < 1 || position > currentCards.length) {
+            customAlert(`اكتب رقم ترتيب من 1 إلى ${currentCards.length}.`);
+            return;
+        }
+        const from = currentCards.indexOf(card);
+        const to = position - 1;
+        if (from === to) return;
+        const target = currentCards[to];
+        if (from < to) target.after(card);
+        else target.before(card);
+        return saveAdminProductOrder();
+    }, { inputMode: 'numeric' });
+}
+
 async function saveAdminProductOrder() {
     const adminGrid = document.getElementById('admin-products-grid');
     if (!adminGrid) return;
+    updateAdminProductPositionLabels(adminGrid);
     const previousOrder = [...db.posProductOrder];
     const previousUpdatedAt = Number(db.posProductOrderUpdatedAt || 0);
     const productsById = new Map(db.products.map(product => [String(product.id), product]));
@@ -2532,7 +2581,7 @@ function renderProducts() {
     });
     let posHasProducts = filteredPosProducts.length > 0;
 
-    adminOrderedProducts.forEach(p => {
+    adminOrderedProducts.forEach((p, index) => {
         let catBadge = p.category ? `<div style="font-size:11px; color:var(--text-muted); margin-bottom:5px;">${p.category}</div>` : '';
         let halfCartonBadge = p.allowHalfCarton ? '<div class="half-carton-badge"><i class="fas fa-box-open"></i> تنقيص النصف مفعّل</div>' : '';
         let isLocked = p.isHidden ? true : false;
@@ -2542,8 +2591,9 @@ function renderProducts() {
         
         adminGridHtml += `
             <div class="card admin-product-card" data-product-id="${p.id}" style="position: relative; padding: 8px;">
-                <div style="position: absolute; top: 12px; left: 12px; z-index: 2; background: rgba(0,0,0,0.5); border-radius: 50%; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: ${lockColor}; font-size: 12px;" onclick="toggleProductLock(${p.id})">
-                    <i class="fas ${lockIcon}"></i>
+                <div class="admin-product-badges">
+                    <div class="admin-product-lock" style="color: ${lockColor};" onclick="toggleProductLock(${p.id})"><i class="fas ${lockIcon}"></i></div>
+                    <button type="button" class="admin-product-position" aria-label="ترتيب المنتج: ${index + 1}" title="${isLocked ? 'افتح قفل المنتج لتغيير ترتيبه' : 'النقل إلى رقم'}" ${isLocked ? 'disabled' : 'onclick="requestAdminProductPosition(this)"'}>${index + 1}</button>
                 </div>
                 <div class="product-image-frame" style="opacity:${imgOpacity};"><img src="${getProductImageUrl(p)}" alt="صورة" loading="lazy" style="${getProductImageTransformStyle(p)}"></div>
                 <h3 style="font-size: 13px; margin: 5px 0; opacity: ${imgOpacity}; transition: opacity 0.3s;">${p.name}</h3>
