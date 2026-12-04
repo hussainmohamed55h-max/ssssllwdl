@@ -1,11 +1,11 @@
-const CACHE_NAME = 'pos-offline-v59';
+const CACHE_NAME = 'pos-offline-v60';
 const PRODUCT_IMAGES_CACHE = 'pos-product-images-v1';
 const urlsToCache = [
     './',
     './index.html',
     './manifest.json',
-    './style.css?v=6.8.0',
-    './script.js?v=6.8.0',
+    './style.css?v=6.8.1',
+    './script.js?v=6.8.1',
     './version.json',
     './convex-config.js',
     './vendor/convex.browser.bundle.js',

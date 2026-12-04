@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.8.0';
+const APP_VERSION = '6.8.1';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -2375,7 +2375,8 @@ function updateAdminProductDrag(timestamp) {
     const speed = y < top + edge ? -Math.min(1, (top + edge - y) / edge)
         : y > bottom - edge ? Math.min(1, (y - bottom + edge) / edge) : 0;
     const beforeScroll = tab.scrollTop;
-    if (speed) tab.scrollTop += Math.sign(speed) * Math.max(1, Math.round(Math.abs(speed) * elapsed * 0.65));
+    const scrollRate = speed < 0 ? 0.8 : 0.65;
+    if (speed) tab.scrollTop += Math.sign(speed) * Math.max(1, Math.round(Math.abs(speed) * elapsed * scrollRate));
     if (x === state.hitX && y === state.hitY && beforeScroll === tab.scrollTop) return;
     state.hitX = x;
     state.hitY = y;
