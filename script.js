@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.9.0';
+const APP_VERSION = '6.9.1';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -4359,12 +4359,6 @@ async function applyAppUpdate() {
                 await registration.update();
                 if (registration.waiting) registration.waiting.postMessage({ type: 'SKIP_WAITING' });
             }
-        }
-        if ('caches' in globalThis) {
-            const cacheNames = await caches.keys();
-            await Promise.all(cacheNames
-                .filter(name => name.startsWith('pos-offline-'))
-                .map(name => caches.delete(name)));
         }
         const targetVersion = encodeURIComponent(latestAvailableVersion || Date.now());
         window.location.replace(`./?updated=${targetVersion}&time=${Date.now()}`);

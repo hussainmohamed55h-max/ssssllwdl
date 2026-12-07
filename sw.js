@@ -1,29 +1,46 @@
-const CACHE_NAME = 'pos-offline-v62';
+const CACHE_NAME = 'pos-offline-v63';
 const PRODUCT_IMAGES_CACHE = 'pos-product-images-v1';
-const urlsToCache = [
-    './',
-    './index.html',
+const APP_ROOT = self.registration.scope;
+const APP_SHELL = new URL('index.html', APP_ROOT).href;
+const REQUIRED_APP_FILES = [
     './manifest.json',
-    './style.css?v=6.9.0',
-    './script.js?v=6.9.0',
+    './style.css?v=6.9.1',
+    './script.js?v=6.9.1',
     './version.json',
     './convex-config.js',
     './vendor/convex.browser.bundle.js',
     './vendor/html2canvas.min.js',
     './icon-192.png',
-    './icon-512.png',
-    'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css',
-    'https://cdn.jsdelivr.net/npm/localforage@1.10.0/dist/localforage.min.js'
-];
+    './icon-512.png'
+].map(path => new URL(path, APP_ROOT).href);
+let preparingOfflineCache;
+
+function prepareOfflineCache() {
+    if (preparingOfflineCache) return preparingOfflineCache;
+    preparingOfflineCache = (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const missing = (await Promise.all(REQUIRED_APP_FILES.map(async url =>
+            (await cache.match(url)) ? null : url
+        ))).filter(Boolean);
+        if (missing.length) {
+            await cache.addAll(missing.map(url => new Request(url, { cache: 'reload' })));
+        }
+        if (!(await cache.match(APP_SHELL))) {
+            for (const url of [APP_SHELL, APP_ROOT]) {
+                const response = await fetch(url, { cache: 'reload' }).catch(() => null);
+                if (response?.ok && response.headers.get('content-type')?.includes('text/html')) {
+                    await cache.put(APP_SHELL, response);
+                    return;
+                }
+            }
+            throw new Error('Offline startup page is unavailable');
+        }
+    })().finally(() => { preparingOfflineCache = null; });
+    return preparingOfflineCache;
+}
 
 self.addEventListener('install', event => {
-    event.waitUntil(
-        caches.open(CACHE_NAME)
-            .then(cache => Promise.all(
-                urlsToCache.map(url => cache.add(url).catch(() => undefined))
-            ))
-            .then(() => self.skipWaiting())
-    );
+    event.waitUntil(prepareOfflineCache().then(() => self.skipWaiting()));
 });
 
 async function cacheProductImages(urls) {
@@ -54,6 +71,13 @@ async function cacheProductImages(urls) {
 }
 
 self.addEventListener('message', event => {
+    if (event.data?.type === 'PREPARE_OFFLINE') {
+        event.waitUntil(prepareOfflineCache().then(
+            () => event.ports[0]?.postMessage({ ready: true }),
+            () => event.ports[0]?.postMessage({ ready: false })
+        ));
+        return;
+    }
     if (event.data && event.data.type === 'SKIP_WAITING') {
         self.skipWaiting();
         return;
@@ -101,6 +125,24 @@ async function getCachedProductImage(request) {
     }
 }
 
+async function loadAppNavigation(request) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3500);
+    try {
+        const response = await fetch(request, { signal: controller.signal });
+        if (response.ok) return response;
+        return (await caches.match(APP_SHELL, { cacheName: CACHE_NAME })) || response;
+    } catch {
+        return (await caches.match(APP_SHELL, { cacheName: CACHE_NAME })) ||
+            new Response('اتصل بالإنترنت مرة واحدة لتجهيز التشغيل دون إنترنت.', {
+                status: 503,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+            });
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
 self.addEventListener('fetch', event => {
     const requestUrl = new URL(event.request.url);
     if (event.request.method === 'GET' && requestUrl.pathname.endsWith('/version.json')) {
@@ -116,17 +158,9 @@ self.addEventListener('fetch', event => {
         return;
     }
 
-    if (event.request.mode === 'navigate') {
-        event.respondWith(
-            fetch(event.request)
-                .then(response => {
-                    if (response && response.ok) {
-                        caches.open(CACHE_NAME).then(cache => cache.put('./index.html', response.clone()));
-                    }
-                    return response;
-                })
-                .catch(() => caches.match('./index.html'))
-        );
+    if (event.request.mode === 'navigate' && event.request.method === 'GET' &&
+        (requestUrl.origin + requestUrl.pathname === APP_ROOT || requestUrl.origin + requestUrl.pathname === APP_SHELL)) {
+        event.respondWith(loadAppNavigation(event.request));
         return;
     }
 
@@ -163,7 +197,7 @@ self.addEventListener('activate', event => {
         caches.keys().then(cacheNames => {
             return Promise.all(
                 cacheNames.map(cacheName => {
-                    if (cacheWhitelist.indexOf(cacheName) === -1) {
+                    if (cacheName.startsWith('pos-offline-') && !cacheWhitelist.includes(cacheName)) {
                         return caches.delete(cacheName);
                     }
                 })

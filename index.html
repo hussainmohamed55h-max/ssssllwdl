@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=6.9.0">
+    <link rel="stylesheet" href="style.css?v=6.9.1">
 </head>
 <body class="light-mode">
 
@@ -378,13 +378,19 @@
 
     <script>
         if ('serviceWorker' in navigator) {
-            window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(registration => {
-                    console.log('ServiceWorker registration successful');
-                    registration.update().catch(() => undefined);
-                }).catch(err => {
-                    console.log('ServiceWorker registration failed: ', err);
-                });
+            const prepareOffline = () => {
+                if (navigator.onLine) navigator.serviceWorker.controller?.postMessage({ type: 'PREPARE_OFFLINE' });
+            };
+            navigator.serviceWorker.addEventListener('controllerchange', prepareOffline);
+            window.addEventListener('online', prepareOffline);
+            window.addEventListener('load', async () => {
+                try {
+                    await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+                    await navigator.serviceWorker.ready;
+                    prepareOffline();
+                } catch (error) {
+                    console.warn('تعذر تسجيل تشغيل التطبيق دون إنترنت.', error);
+                }
             });
         }
 
@@ -416,6 +422,6 @@
     <script src="./vendor/convex.browser.bundle.js"></script>
     <script src="./vendor/html2canvas.min.js"></script>
     <script src="./convex-config.js"></script>
-    <script src="script.js?v=6.9.0"></script>
+    <script src="script.js?v=6.9.1"></script>
 </body>
 </html>
