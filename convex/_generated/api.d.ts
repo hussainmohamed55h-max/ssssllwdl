@@ -17,6 +17,7 @@ import type * as payments from "../payments.js";
 import type * as productOrder from "../productOrder.js";
 import type * as products from "../products.js";
 import type * as settings from "../settings.js";
+import type * as sharedSync from "../sharedSync.js";
 
 import type {
   ApiFromModules,
@@ -34,6 +35,7 @@ declare const fullApi: ApiFromModules<{
   productOrder: typeof productOrder;
   products: typeof products;
   settings: typeof settings;
+  sharedSync: typeof sharedSync;
 }>;
 
 /**

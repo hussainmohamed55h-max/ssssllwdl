@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=6.9.1">
+    <link rel="stylesheet" href="style.css?v=6.10.0">
 </head>
 <body class="light-mode">
 
@@ -79,11 +79,18 @@
         </section>
 
         <section id="tab-settlements" class="tab-content">
+            <div id="settlementCustomerList">
             <div class="settlement-search-box">
                 <label for="settlementCustomerSearch"><i class="fas fa-magnifying-glass"></i> ابحث عن اسم الزبون</label>
                 <input type="search" id="settlementCustomerSearch" placeholder="اكتب أي جزء من الاسم..." autocomplete="off" oninput="renderSettlementCustomers()">
             </div>
-            <div id="settlementCustomerResults" class="settlement-customer-results"></div>
+            <div class="settlement-customer-picker">
+                <div id="settlementCustomerResults" class="settlement-customer-results" aria-label="أسماء الزبائن"></div>
+                <div class="tab-scroll-rail tab-scroll-rail-hidden" data-scroll-target="settlementCustomerResults" aria-label="شريط نزول أسماء الزبائن">
+                    <div class="tab-scroll-thumb"></div>
+                </div>
+            </div>
+            </div>
             <div id="settlementWorkspace" class="settlement-workspace">
                 <div class="settlement-empty-state"><i class="fas fa-hand-holding-dollar"></i><p>اختر زبوناً لعرض الدين والتسديدات.</p></div>
             </div>
@@ -109,6 +116,7 @@
                     <div class="version-card-title"><i class="fas fa-code-branch"></i> إصدار النسخة</div>
                     <strong id="currentAppVersion">—</strong>
                     <span id="appVersionStatus">جاري فحص التحديثات…</span>
+                    <span id="sharedSyncStatus" role="status">جاري فحص المزامنة…</span>
                     <button id="settingsUpdateBtn" class="btn-3d" type="button" onclick="applyAppUpdate()" hidden><i class="fas fa-cloud-arrow-down"></i> تحديث الآن</button>
                     <button id="checkUpdateBtn" class="btn-3d btn-blue" type="button" onclick="checkForAppUpdate()"><i class="fas fa-rotate"></i> فحص التحديث</button>
                 </div>
@@ -229,7 +237,7 @@
                 <div id="cart-customer-error" class="cart-customer-error" role="alert">يرجى اختيار اسم الزبون أولاً</div>
             </div>
             <div id="cart-representative-group" class="input-group cart-representative-required">
-                <input id="cart-representative-input" placeholder="اسم المندوب..." aria-label="اسم المندوب" aria-required="true" autocomplete="name" oninput="handleRepresentativeNameInput()">
+                <input id="cart-representative-input" placeholder="اسم المندوب (إجباري)..." aria-label="اسم المندوب" aria-required="true" required autocomplete="off" oninput="handleRepresentativeNameInput()">
                 <div id="cart-representative-error" class="cart-representative-error" role="alert">يرجى كتابة اسم المندوب أولاً</div>
             </div>
             <div style="display: flex; justify-content: space-between; background: var(--input-bg); padding: 10px; border-radius: 10px; margin-bottom: 15px; border: 1px solid var(--border-color);">
@@ -422,6 +430,6 @@
     <script src="./vendor/convex.browser.bundle.js"></script>
     <script src="./vendor/html2canvas.min.js"></script>
     <script src="./convex-config.js"></script>
-    <script src="script.js?v=6.9.1"></script>
+    <script src="script.js?v=6.10.0"></script>
 </body>
 </html>

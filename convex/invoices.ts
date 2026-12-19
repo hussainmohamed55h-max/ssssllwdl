@@ -58,12 +58,13 @@ export const createInvoice = mutation({
       .unique();
 
     if (existing) {
-      return { invoiceId: existing._id, invoiceNumber: existing.id, created: false };
+      return { invoiceId: existing._id, invoiceNumber: existing.id, updatedAt: existing.updatedAt ?? existing._creationTime, created: false };
     }
 
     const invoiceNumber = await allocateInvoiceNumber(ctx);
-    const invoiceId = await ctx.db.insert("invoices", { ...args, id: invoiceNumber });
-    return { invoiceId, invoiceNumber, created: true };
+    const updatedAt = Date.now();
+    const invoiceId = await ctx.db.insert("invoices", { ...args, id: invoiceNumber, updatedAt });
+    return { invoiceId, invoiceNumber, updatedAt, created: true };
   },
 });
 
@@ -80,14 +81,16 @@ export const updateInvoice = mutation({
     }
     if (existing.isDeleted === true) throw new Error("Invoice not found");
 
+    const updatedAt = Math.max(Date.now(), Number(existing.updatedAt ?? existing._creationTime) + 1);
     await ctx.db.replace(existing._id, {
       ...args,
       id: existing.id,
       date: existing.date,
       time: existing.time,
       createdAt: existing.createdAt ?? existing._creationTime,
+      updatedAt,
     });
-    return existing._id;
+    return { invoiceId: existing._id, updatedAt };
   },
 });
 
@@ -100,8 +103,21 @@ export const deleteInvoice = mutation({
       .unique();
 
     if (!existing) return false;
-    await ctx.db.patch(existing._id, { isDeleted: true });
+    await ctx.db.patch(existing._id, { isDeleted: true, updatedAt: Math.max(Date.now(), Number(existing.updatedAt ?? existing._creationTime) + 1) });
     return true;
+  },
+});
+
+// Renaming a customer must not overwrite amounts, quantities or the date of
+// an invoice that another device has edited in the meantime.
+export const updateInvoiceCustomer = mutation({
+  args: { localId: v.string(), customerLocalId: v.string(), customer: v.string(), phone: v.string() },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db.query("invoices").withIndex("by_localId", q => q.eq("localId", args.localId)).unique();
+    if (!existing || existing.isDeleted) return null;
+    const updatedAt = Math.max(Date.now(), Number(existing.updatedAt ?? existing._creationTime) + 1);
+    await ctx.db.patch(existing._id, { customerLocalId: args.customerLocalId, customer: args.customer, phone: args.phone, updatedAt });
+    return { invoiceId: existing._id, updatedAt };
   },
 });
 

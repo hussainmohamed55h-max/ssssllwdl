@@ -17,23 +17,30 @@ async function findCustomer(ctx: any, localId: string, nameKey: string) {
 }
 
 export const upsertCustomer = mutation({
-  args: customerArgs.fields,
-  handler: async (ctx, args) => {
+  args: { ...customerArgs.fields, changeKind: v.optional(v.union(v.literal("profile"), v.literal("debt"))) },
+  handler: async (ctx, { changeKind, ...args }) => {
     const existing = await findCustomer(ctx, args.localId, args.nameKey);
     const updatedAt = Math.max(
       Date.now(),
       Number(existing?.updatedAt || 0) + (existing ? 1 : 0),
       Number(args.updatedAt || 0),
     );
-    if (!existing) return await ctx.db.insert("customers", { ...args, updatedAt });
+    if (!existing) return { customerId: await ctx.db.insert("customers", { ...args, updatedAt }), localId: args.localId };
 
+    if (existing.isDeleted && changeKind) throw new Error("Customer was deleted");
+
+    const { _id, _creationTime, ...previous } = existing;
+    const fields = changeKind === "profile" ? { ...previous, name: args.name, nameKey: args.nameKey, phone: args.phone, address: args.address }
+      : changeKind === "debt" ? { ...previous, debtAdjustment: args.debtAdjustment }
+      : args;
     await ctx.db.replace(existing._id, {
-      ...args,
+      ...fields,
       localId: existing.localId,
+      localIdAliases: [...new Set([...(existing.localIdAliases || []), ...(args.localId !== existing.localId ? [args.localId] : [])])],
       archivedDebt: Number(existing.archivedDebt || 0),
       updatedAt,
     });
-    return existing._id;
+    return { customerId: existing._id, localId: existing.localId };
   },
 });
 

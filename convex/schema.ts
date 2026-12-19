@@ -31,6 +31,7 @@ export const invoiceFields = {
   total: v.number(),
   items: v.array(invoiceItemValidator),
   createdAt: v.optional(v.number()),
+  updatedAt: v.optional(v.number()),
   isHiddenFromLedger: v.optional(v.boolean()),
   isDeleted: v.optional(v.boolean()),
 };
@@ -66,6 +67,7 @@ export const categoryFields = {
 
 export const customerFields = {
   localId: v.string(),
+  localIdAliases: v.optional(v.array(v.string())),
   id: v.number(),
   name: v.string(),
   nameKey: v.string(),

@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.9.1';
+const APP_VERSION = '6.10.0';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -149,6 +149,29 @@ function normalizeCustomerNameKey(name) {
     return String(name || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase('ar');
 }
 
+// Only record a verified alias returned by the server or discovered when two
+// records were matched by the existing customer merge rules. Never guess a
+// financial association merely because a name resembles another name.
+function canonicalCustomerId(id) {
+    let current = String(id || '');
+    const seen = new Set();
+    while (current && !seen.has(current) && Object.prototype.hasOwnProperty.call(db.customerAliases || {}, current)) {
+        seen.add(current);
+        current = String(db.customerAliases[current] || current);
+    }
+    return current;
+}
+
+function rememberCustomerAlias(previous, canonical) {
+    const from = String(previous || ''), to = canonicalCustomerId(canonical);
+    if (!from || !to || from === to) return;
+    db.customerAliases = { ...(db.customerAliases || {}), [from]: to };
+}
+
+function resolveCustomerReference(payload) {
+    return payload?.customerLocalId ? { ...payload, customerLocalId: canonicalCustomerId(payload.customerLocalId) } : payload;
+}
+
 function normalizeCustomerSearchText(name) {
     return String(name || '')
         .normalize('NFKD')
@@ -279,9 +302,9 @@ async function saveCustomerAndRelatedInvoices(customer, customerAction, invoices
             'pos_db_abu_amir'
         );
         const queueStore = transaction.objectStore(IDB_SYNC_QUEUE_STORE);
-        queueStore.put(createSyncQueueItem('customer', customer.id, customerAction, customer));
+        queueStore.put(createSyncQueueItem('customer', customer.id, customerAction, { ...customer, ...(customerAction === 'update' ? { syncChangeKind: 'profile' } : {}) }));
         relatedInvoices.forEach(invoice => {
-            queueStore.put(createSyncQueueItem('invoice', invoice.id, 'update', invoice));
+            queueStore.put(createSyncQueueItem('invoice', invoice.id, 'updateCustomerMetadata', invoice));
         });
         transaction.oncomplete = () => resolve();
         transaction.onerror = () => reject(transaction.error);
@@ -289,10 +312,10 @@ async function saveCustomerAndRelatedInvoices(customer, customerAction, invoices
     });
 }
 
-async function saveProductAndQueueOperation(product, action) {
+async function saveProductAndQueueOperation(product, action, changedFields) {
     const idb = await initIndexedDB();
     const storedProduct = normalizeProductForStorage(product);
-    const queueItem = createSyncQueueItem('product', storedProduct.id, action, storedProduct);
+    const queueItem = createSyncQueueItem('product', storedProduct.id, action, { ...storedProduct, ...(changedFields ? { syncChangedFields: changedFields } : {}) });
     return new Promise((resolve, reject) => {
         const transaction = idb.transaction([IDB_PRODUCTS_STORE, IDB_STORE, IDB_SYNC_QUEUE_STORE], 'readwrite');
         transaction.objectStore(IDB_PRODUCTS_STORE).put(JSON.parse(JSON.stringify(storedProduct)));
@@ -333,6 +356,18 @@ async function deleteProductAndQueueOperation(product, productOrderPayload = nul
 
 let syncQueueInProgress = false;
 let syncRequestedWhileRunning = false;
+let syncQueueHasErrors = false;
+let pendingSyncCount = 0;
+
+function updateSyncStatus() {
+    const status = document.getElementById('sharedSyncStatus');
+    if (!status) return;
+    const connected = liveSharedDataClient?.connectionState?.()?.isWebSocketConnected;
+    status.textContent = !navigator.onLine ? '🔴 غير متصل — الحفظ المحلي فعال' :
+        syncQueueHasErrors ? '🟡 عمليات محفوظة محلياً بانتظار إعادة المحاولة' :
+        syncQueueInProgress || pendingSyncCount || !connected || !liveSharedDataIsReady() ?
+            '🟡 جاري المزامنة' : '🟢 متصل — المزامنة الفورية فعالة';
+}
 
 async function getPendingSyncItems() {
     const idb = await initIndexedDB();
@@ -428,10 +463,14 @@ async function sendInvoiceSyncItem(client, item) {
     const invoiceApi = convex.anyApi.invoices;
     if (!item.payload || !item.payload.localId) throw new Error('Invoice sync item is missing localId');
     if (item.action === 'create') {
-        return client.mutation(invoiceApi.createInvoice, normalizeInvoiceForConvex(item.payload));
+        return client.mutation(invoiceApi.createInvoice, normalizeInvoiceForConvex(resolveCustomerReference(item.payload)));
     }
     if (item.action === 'update') {
-        return client.mutation(invoiceApi.updateInvoice, normalizeInvoiceForConvex(item.payload));
+        return client.mutation(invoiceApi.updateInvoice, normalizeInvoiceForConvex(resolveCustomerReference(item.payload)));
+    }
+    if (item.action === 'updateCustomerMetadata') {
+        const invoice = resolveCustomerReference(item.payload);
+        return client.mutation(invoiceApi.updateInvoiceCustomer, { localId: invoice.localId, customerLocalId: invoice.customerLocalId, customer: invoice.customer, phone: invoice.phone });
     }
     if (item.action === 'delete') {
         return client.mutation(invoiceApi.deleteInvoice, { localId: String(item.payload.localId) });
@@ -466,7 +505,7 @@ async function sendProductSyncItem(client, item) {
     const productApi = convex.anyApi.products;
     if (!item.payload || !item.payload.localId) throw new Error('Product sync item is missing localId');
     if (item.action === 'create') return client.mutation(productApi.createProduct, normalizeProductForConvex(item.payload));
-    if (item.action === 'update') return client.mutation(productApi.updateProduct, normalizeProductForConvex(item.payload));
+    if (item.action === 'update') return client.mutation(productApi.updateProduct, { ...normalizeProductForConvex(item.payload), ...(item.payload.syncChangedFields ? { changedFields: item.payload.syncChangedFields } : {}) });
     if (item.action === 'delete') return client.mutation(productApi.deleteProductV2, normalizeProductForConvex({
         ...item.payload,
         isDeleted: true,
@@ -510,7 +549,12 @@ async function sendCustomerSyncItem(client, item) {
     if (!item.payload || !item.payload.localId) throw new Error('Customer sync item is missing localId');
     const payload = normalizeCustomerForConvex(item.payload, item.action === 'delete');
     if (item.action === 'create' || item.action === 'update') {
-        return client.mutation(customerApi.upsertCustomer, payload);
+        const result = await client.mutation(customerApi.upsertCustomer, { ...payload, ...(item.payload.syncChangeKind ? { changeKind: item.payload.syncChangeKind } : {}) });
+        if (result?.localId && result.localId !== payload.localId) {
+            rememberCustomerAlias(payload.localId, result.localId);
+            await saveToIndexedDB('pos_db_abu_amir', getAppDataWithoutProducts());
+        }
+        return result;
     }
     if (item.action === 'delete') return client.mutation(customerApi.deleteCustomer, payload);
     throw new Error(`Unsupported customer sync action: ${item.action}`);
@@ -519,7 +563,7 @@ async function sendCustomerSyncItem(client, item) {
 async function sendPaymentSyncItem(client, item) {
     if (!item.payload || !item.payload.localId) throw new Error('Payment sync item is missing localId');
     const payload = normalizePaymentForStorage({
-        ...item.payload,
+        ...resolveCustomerReference(item.payload),
         ...(item.action === 'delete' ? { isDeleted: true } : {})
     });
     if (item.action === 'create' || item.action === 'update') {
@@ -596,23 +640,39 @@ async function syncPendingChangesToConvex(watchedInvoiceId) {
         return;
     }
     syncQueueInProgress = true;
+    updateSyncStatus();
     const missingInvoiceIds = new Set();
+    const failedEntities = new Set();
+    const failedCustomerIds = new Set();
+    let remaining = 0;
     try {
         if (!globalThis.CONVEX_URL || !globalThis.convex || !convex.ConvexHttpClient) {
             throw new Error('Convex client is not configured');
         }
         const client = new convex.ConvexHttpClient(globalThis.CONVEX_URL);
         const pendingItems = await getPendingSyncItems();
+        remaining = pendingItems.length;
+        pendingSyncCount = remaining;
         for (const item of pendingItems) {
+            if (!navigator.onLine) break;
             const invoiceId = item.type === 'invoice' ? item.payload?.localId : undefined;
-            if (invoiceId && missingInvoiceIds.has(invoiceId)) continue;
+            const entityKey = `${item.type}:${item.payload?.localId || item.entityId}`;
+            if (failedEntities.has(entityKey) || (item.payload?.customerLocalId && failedCustomerIds.has(item.payload.customerLocalId))) continue;
             try {
                 const result = await sendSyncQueueItem(client, item);
-                if (item.type === 'invoice' && item.action === 'create') {
-                    await applyAssignedInvoiceNumber(item, result);
+                if (item.type === 'invoice') {
+                    if (item.action === 'create') await applyAssignedInvoiceNumber(item, result);
+                    const invoice = db.invoices.find(current => current.localId === item.payload?.localId);
+                    if (invoice && Number(result?.updatedAt) > Number(invoice.updatedAt || 0)) {
+                        invoice.updatedAt = Number(result.updatedAt);
+                        await saveToIndexedDB('pos_db_abu_amir', getAppDataWithoutProducts());
+                    }
                 }
                 await removeSyncQueueItem(item.id);
+                remaining--;
             } catch (error) {
+                failedEntities.add(entityKey);
+                if (item.type === 'customer') failedCustomerIds.add(item.payload?.localId);
                 if (invoiceId && item.action === 'update' && String(error?.message || error).includes('Invoice not found')) {
                     missingInvoiceIds.add(invoiceId);
                     console.warn('تعديل فاتورة بانتظار توفر الفاتورة الأصلية؛ لم تُنشأ فاتورة جديدة.');
@@ -620,13 +680,20 @@ async function syncPendingChangesToConvex(watchedInvoiceId) {
                 }
                 await incrementSyncQueueRetry(item.id);
                 console.error('تعذرت مزامنة العملية، وستتم إعادة المحاولة لاحقًا.', error);
-                break;
             }
         }
     } catch (error) {
         console.error('تعذر بدء المزامنة.', error);
+        remaining = Math.max(1, remaining);
     } finally {
+        pendingSyncCount = remaining;
+        syncQueueHasErrors = remaining > 0;
         syncQueueInProgress = false;
+        updateSyncStatus();
+        if (liveSharedDataApplyRequested) {
+            liveSharedDataApplyRequested = false;
+            scheduleLiveSharedDataApply();
+        }
         if (syncRequestedWhileRunning) {
             syncRequestedWhileRunning = false;
             syncPendingChangesToConvex();
@@ -645,11 +712,13 @@ let liveSharedDataUnsubscribers = [];
 let liveSharedDataApplyInProgress = false;
 let liveSharedDataApplyRequested = false;
 let liveSharedDataGeneration = 0;
+let liveSharedDataApplyTimer = null;
 let liveSharedDataSnapshots = createEmptyLiveSharedDataSnapshots();
 
 function createEmptyLiveSharedDataSnapshots() {
     return {
         ready: new Set(),
+        dirty: new Set(),
         products: [],
         deletedProducts: [],
         categories: [],
@@ -712,6 +781,7 @@ function normalizeDownloadedInvoice(invoice) {
         statusColor: String(invoice.statusColor || ''),
         total: Number(invoice.total || 0),
         createdAt: Number(invoice.createdAt || invoice._creationTime || 0),
+        updatedAt: Number(invoice.updatedAt || invoice._creationTime || 0),
         items: (Array.isArray(invoice.items) ? invoice.items : []).map(item => ({
             ...item,
             id: Number(item.id),
@@ -785,6 +855,9 @@ function mergeDownloadedCustomers(remoteCustomers, pendingItems) {
 
     remoteCustomers.forEach(remoteValue => {
         if (!remoteValue || typeof remoteValue.localId !== 'string') return;
+        for (const alias of Array.isArray(remoteValue.localIdAliases) ? remoteValue.localIdAliases : []) {
+            rememberCustomerAlias(alias, remoteValue.localId);
+        }
         const remote = normalizeDownloadedCustomer(remoteValue);
         const local = byLocalId.get(remote.localId) || byNameKey.get(remote.nameKey);
         const hasPendingChange = Boolean(local && pendingLocalIds.has(local.localId)) || pendingNameKeys.has(remote.nameKey);
@@ -808,10 +881,12 @@ function mergeDownloadedCustomers(remoteCustomers, pendingItems) {
 
         if (!hasPendingChange && remote.updatedAt >= Number(local.updatedAt || 0)) {
             const previousLocalId = local.localId;
+            rememberCustomerAlias(previousLocalId, remote.localId);
             Object.assign(local, remote);
             byLocalId.delete(previousLocalId);
             byLocalId.set(local.localId, local);
         } else if (local.localId !== remote.localId) {
+            rememberCustomerAlias(local.localId, remote.localId);
             byLocalId.delete(local.localId);
             local.localId = remote.localId;
             byLocalId.set(local.localId, local);
@@ -859,6 +934,15 @@ function applyDownloadedProductsAdminSettings(remoteAppSettings, pendingItems) {
 }
 
 async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, remoteCategories, remoteInvoices, remoteCustomers, remotePayments, remoteProductOrder, remoteAppSettings, pendingItems) {
+    // Financial reads must be complete together: never calculate debt using
+    // a new invoice snapshot with missing customers or payment records.
+    const completeFinance = [remoteInvoices, remoteCustomers, remotePayments].every(Array.isArray);
+    remoteProducts = Array.isArray(remoteProducts) ? remoteProducts : [];
+    remoteDeletedProducts = Array.isArray(remoteDeletedProducts) ? remoteDeletedProducts : [];
+    remoteCategories = Array.isArray(remoteCategories) ? remoteCategories : [];
+    remoteInvoices = completeFinance ? remoteInvoices : [];
+    remoteCustomers = completeFinance ? remoteCustomers : [];
+    remotePayments = completeFinance ? remotePayments : null;
     const pendingLocalIds = new Set(
         pendingItems
             .filter(item => item.status === 'pending' && ['product', 'category', 'invoice', 'customer'].includes(item.type))
@@ -869,6 +953,7 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
     const previousCategories = JSON.parse(JSON.stringify(db.categories));
     const previousInvoices = JSON.parse(JSON.stringify(db.invoices));
     const previousCustomers = JSON.parse(JSON.stringify(db.customers));
+    const previousCustomerAliases = { ...(db.customerAliases || {}) };
     const previousPayments = JSON.parse(JSON.stringify(db.payments));
     const previousProductOrder = [...db.posProductOrder];
     const previousProductOrderUpdatedAt = Number(db.posProductOrderUpdatedAt || 0);
@@ -938,6 +1023,7 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
         if (pendingLocalIds.has(`invoice:${remote.localId}`)) return;
         const downloaded = normalizeDownloadedInvoice(remote);
         const local = invoicesByLocalId.get(downloaded.localId);
+        if (local && downloaded.updatedAt < Number(local.updatedAt || 0)) return;
         if (downloaded.isDeleted) {
             if (local) {
                 db.invoices = db.invoices.filter(invoice => invoice !== local);
@@ -963,7 +1049,7 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
         .filter(item => item.status === 'pending' && item.type === 'customer')
         .map(item => normalizeCustomerNameKey(item.payload && item.payload.name)));
     const retentionCutoff = Date.now() - INVOICE_RETENTION_MS;
-    db.invoices = db.invoices.filter(invoice => {
+    if (completeFinance) db.invoices = db.invoices.filter(invoice => {
         const localId = String(invoice && invoice.localId || '');
         if (!localId || remoteInvoiceLocalIds.has(localId) || pendingLocalIds.has(`invoice:${localId}`)) return true;
         if ((invoice.customerLocalId && pendingCustomerLocalIds.has(String(invoice.customerLocalId))) ||
@@ -972,8 +1058,10 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
         return !createdAt || createdAt > retentionCutoff;
     });
 
-    mergeDownloadedCustomers(remoteCustomers, pendingItems);
-    mergeDownloadedPayments(remotePayments, pendingItems);
+    if (completeFinance) {
+        mergeDownloadedCustomers(remoteCustomers, pendingItems);
+        mergeDownloadedPayments(remotePayments, pendingItems);
+    }
     const hasPendingProductOrder = pendingItems.some(item =>
         item.status === 'pending' && item.type === 'productOrder'
     );
@@ -991,7 +1079,7 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
             .map(item => normalizeCustomerNameKey(item.payload && item.payload.name))
     ]);
     const hasSharedCustomers = remoteCustomers.some(customer => customer && !customer.isDeleted);
-    const inferredCustomers = !hasSharedCustomers && db.customers.length === 0
+    const inferredCustomers = completeFinance && !hasSharedCustomers && db.customers.length === 0
         ? addMissingCustomersFromInvoices(db.invoices, blockedCustomerNameKeys)
         : [];
 
@@ -1005,11 +1093,44 @@ async function mergeDownloadedCatalog(remoteProducts, remoteDeletedProducts, rem
         db.categories = previousCategories;
         db.invoices = previousInvoices;
         db.customers = previousCustomers;
+        db.customerAliases = previousCustomerAliases;
         db.payments = previousPayments;
         db.posProductOrder = previousProductOrder;
         db.posProductOrderUpdatedAt = previousProductOrderUpdatedAt;
         throw error;
     }
+}
+
+const SHARED_PAGE_SIZE = 100;
+
+async function readCompleteSharedTable(client, table) {
+    const records = [];
+    let cursor = null;
+    do {
+        const read = typeof client.consistentQuery === 'function' ? client.consistentQuery.bind(client) : client.query.bind(client);
+        let page;
+        try {
+            page = await read(convex.anyApi.sharedSync.readPage, {
+                table, paginationOpts: { numItems: SHARED_PAGE_SIZE, cursor }
+            });
+        } catch (error) {
+            // The local preview can still read the previous backend before the
+            // matching release is deployed; never treat a capped reply as full.
+            if (cursor !== null || !/Could not find public function|Function .* not found/i.test(String(error?.message || error))) throw error;
+            const legacy = table === 'products'
+                ? (await Promise.all([read(convex.anyApi.products.getProducts, {limit: 5000}), read(convex.anyApi.products.getDeletedProducts, {limit: 5000})])).flat()
+                : await read(convex.anyApi[table][{categories:'getCategories', invoices:'getInvoices', customers:'getCustomers', payments:'getPayments'}[table]], {limit: 5000});
+            if (!Array.isArray(legacy) || legacy.length >= 5000) throw new Error(`Legacy read incomplete: ${table}`);
+            return legacy;
+        }
+        if (!page || !Array.isArray(page.page) || (!page.isDone && (!page.continueCursor || page.continueCursor === cursor))) {
+            throw new Error(`Incomplete page for ${table}`);
+        }
+        records.push(...page.page);
+        if (page.isDone) return records;
+        cursor = page.continueCursor;
+    } while (navigator.onLine);
+    throw new Error('Connection interrupted during shared read');
 }
 
 async function pruneExpiredInvoicesFromConvex(client) {
@@ -1043,23 +1164,19 @@ async function downloadCatalogFromConvex() {
         if (!globalThis.CONVEX_URL || !globalThis.convex || !convex.ConvexHttpClient) return false;
         const client = new convex.ConvexHttpClient(globalThis.CONVEX_URL);
         await pruneExpiredInvoicesFromConvex(client);
-        const [remoteProducts, remoteDeletedProducts, remoteCategories, remoteInvoices, remoteCustomers, remotePayments, remoteProductOrder, remoteAppSettings] = await Promise.all([
-            client.query(convex.anyApi.products.getProducts, { limit: 5000 }),
-            client.query(convex.anyApi.products.getDeletedProducts, { limit: 5000 }).catch(error => {
-                console.warn('واجهة مزامنة حذف المنتجات غير منشورة بعد.', error);
-                return [];
-            }),
-            client.query(convex.anyApi.categories.getCategories, { limit: 5000 }),
-            client.query(convex.anyApi.invoices.getInvoices, { limit: 5000 }),
-            client.query(convex.anyApi.customers.getCustomers, { limit: 5000 }),
-            client.query(convex.anyApi.payments.getPayments, { limit: 5000 }).catch(error => {
-                console.warn('واجهة مزامنة التسديدات غير منشورة بعد؛ ستبقى البيانات المحلية محفوظة.', error);
-                return null;
-            }),
-            client.query(convex.anyApi.productOrder.getProductOrder, { key: 'pos-product-order' }),
-            client.query(convex.anyApi.settings.getProductsAdminSettings, {})
+        const read = promise => promise.catch(error => { console.warn('تعذرت قراءة قسم من البيانات المشتركة.', error); return null; });
+        const [products, remoteCategories, remoteInvoices, remoteCustomers, remotePayments, remoteProductOrder, remoteAppSettings] = await Promise.all([
+            read(readCompleteSharedTable(client, 'products')),
+            read(readCompleteSharedTable(client, 'categories')),
+            read(readCompleteSharedTable(client, 'invoices')),
+            read(readCompleteSharedTable(client, 'customers')),
+            read(readCompleteSharedTable(client, 'payments')),
+            read(client.query(convex.anyApi.productOrder.getProductOrder, { key: 'pos-product-order' })),
+            read(client.query(convex.anyApi.settings.getProductsAdminSettings, {}))
         ]);
-        if (![remoteProducts, remoteCategories, remoteInvoices, remoteCustomers].every(Array.isArray)) return false;
+        const remoteProducts = products?.filter(product => !product.isDeleted) ?? null;
+        const remoteDeletedProducts = products?.filter(product => product.isDeleted) ?? null;
+        if (![products, remoteCategories, remoteInvoices, remoteCustomers, remotePayments, remoteProductOrder, remoteAppSettings].some(value => value !== null)) return false;
         const pendingItems = await getPendingSyncItems();
         await mergeDownloadedCatalog(
             remoteProducts,
@@ -1068,7 +1185,7 @@ async function downloadCatalogFromConvex() {
             remoteInvoices,
             remoteCustomers,
             remotePayments,
-            remoteProductOrder,
+            products ? remoteProductOrder : null,
             remoteAppSettings,
             pendingItems
         );
@@ -1090,7 +1207,7 @@ function renderSharedDataViews() {
     const ledgerModal = document.getElementById('customerLedgerModal');
     if (ledgerModal && ledgerModal.style.display === 'flex' && activeLedgerCustomerLocalId) {
         const ledgerCustomer = db.customers.find(customer =>
-            String(customer.localId) === String(activeLedgerCustomerLocalId)
+            canonicalCustomerId(customer.localId) === canonicalCustomerId(activeLedgerCustomerLocalId)
         );
         if (ledgerCustomer) openLedger(ledgerCustomer.name, ledgerCustomer.id);
     }
@@ -1101,31 +1218,44 @@ function liveSharedDataIsReady(snapshots = liveSharedDataSnapshots) {
         .every(key => snapshots.ready.has(key));
 }
 
+function scheduleLiveSharedDataApply(generation = liveSharedDataGeneration) {
+    if (liveSharedDataApplyTimer !== null) return;
+    liveSharedDataApplyTimer = setTimeout(() => {
+        liveSharedDataApplyTimer = null;
+        applyLiveSharedDataSnapshots(generation);
+    }, 0);
+}
+
 async function applyLiveSharedDataSnapshots(generation = liveSharedDataGeneration) {
     const snapshots = liveSharedDataSnapshots;
-    if (generation !== liveSharedDataGeneration || !liveSharedDataIsReady(snapshots)) return;
-    if (liveSharedDataApplyInProgress || sharedDataRefreshInProgress) {
+    if (generation !== liveSharedDataGeneration || !navigator.onLine) return;
+    if (liveSharedDataApplyInProgress || sharedDataRefreshInProgress || syncQueueInProgress) {
         liveSharedDataApplyRequested = true;
         return;
     }
+    const financeKeys = ['invoices', 'customers', 'payments'];
+    const financeReady = financeKeys.every(key => snapshots.ready.has(key));
+    const financeDirty = financeReady && financeKeys.some(key => snapshots.dirty.has(key));
+    const productsReady = ['products', 'deletedProducts'].every(key => snapshots.ready.has(key));
+    const keys = [...snapshots.dirty].filter(key => snapshots.ready.has(key) &&
+        (!financeKeys.includes(key) || financeReady) &&
+        (!['products', 'deletedProducts', 'productOrder'].includes(key) || productsReady));
+    if (!keys.length) return;
+    const selected = key => (financeKeys.includes(key) ? financeDirty : key === 'productOrder'
+        ? productsReady && snapshots.ready.has(key) && (keys.includes(key) || keys.includes('products') || keys.includes('deletedProducts'))
+        : keys.includes(key)) ? snapshots[key] : null;
+    const values = ['products', 'deletedProducts', 'categories', 'invoices', 'customers', 'payments', 'productOrder', 'appSettings'].map(selected);
+    keys.forEach(key => snapshots.dirty.delete(key));
     liveSharedDataApplyInProgress = true;
     try {
         const pendingItems = await getPendingSyncItems();
         if (generation !== liveSharedDataGeneration || snapshots !== liveSharedDataSnapshots) return;
-        await mergeDownloadedCatalog(
-            snapshots.products,
-            snapshots.deletedProducts,
-            snapshots.categories,
-            snapshots.invoices,
-            snapshots.customers,
-            snapshots.payments,
-            snapshots.productOrder,
-            snapshots.appSettings,
-            pendingItems
-        );
+        await mergeDownloadedCatalog(...values, pendingItems);
         lastSharedDataRefreshAt = Date.now();
         renderSharedDataViews();
+        updateSyncStatus();
     } catch (error) {
+        keys.forEach(key => snapshots.dirty.add(key));
         console.warn('تعذر تطبيق تحديث Convex الفوري، وسيبقى الفحص الدوري فعالاً.', error);
     } finally {
         liveSharedDataApplyInProgress = false;
@@ -1136,8 +1266,46 @@ async function applyLiveSharedDataSnapshots(generation = liveSharedDataGeneratio
     }
 }
 
+// Each page has its own live subscription. If a cursor changes, rebuild only
+// the affected suffix and do not present an incomplete table as complete.
+function subscribeSharedTable(client, table, generation, publish, onError) {
+    const pages = [];
+    const cancelFrom = index => {
+        const removed = pages.splice(index);
+        removed.forEach(page => { page.active = false; page.unsubscribe?.(); });
+    };
+    const openPage = (index, cursor) => {
+        const entry = { active: true, value: null, unsubscribe: null };
+        pages[index] = entry;
+        entry.unsubscribe = client.onUpdate(convex.anyApi.sharedSync.readPage, {
+            table, paginationOpts: { numItems: SHARED_PAGE_SIZE, cursor }
+        }, value => {
+            if (!entry.active || generation !== liveSharedDataGeneration) return;
+            if (!value || !Array.isArray(value.page) || (!value.isDone && (!value.continueCursor || value.continueCursor === cursor))) {
+                onError(new Error(`Invalid shared page: ${table}`));
+                return;
+            }
+            const old = entry.value;
+            entry.value = value;
+            if (value.isDone) cancelFrom(index + 1);
+            else if (!old || old.isDone || old.continueCursor !== value.continueCursor || !pages[index + 1]) {
+                cancelFrom(index + 1);
+                publish(null);
+                openPage(index + 1, value.continueCursor);
+            }
+            if (pages.every(page => page.value) && pages[pages.length - 1]?.value.isDone) {
+                const records = pages.flatMap(page => page.value.page);
+                publish([...new Map(records.map(record => [record._id || record.localId, record])).values()]);
+            }
+        }, error => { if (entry.active && generation === liveSharedDataGeneration) onError(error); });
+        if (!entry.active) entry.unsubscribe?.();
+    };
+    openPage(0, null);
+    return () => cancelFrom(0);
+}
+
 function startLiveSharedDataSync() {
-    if (!navigator.onLine || liveSharedDataClient) return false;
+    if (!localDatabaseReady || !navigator.onLine || liveSharedDataClient) return false;
     if (!globalThis.CONVEX_URL || !globalThis.convex || !convex.ConvexClient) {
         console.warn('عميل Convex الفوري غير متوفر؛ سيستمر الفحص الدوري.');
         return false;
@@ -1149,28 +1317,46 @@ function startLiveSharedDataSync() {
         liveSharedDataClient = new convex.ConvexClient(globalThis.CONVEX_URL, {
             unsavedChangesWarning: false
         });
-        const subscribe = (key, query, args) => {
-            const unsubscribe = liveSharedDataClient.onUpdate(query, args, value => {
-                if (generation !== liveSharedDataGeneration) return;
-                liveSharedDataSnapshots[key] = value;
-                liveSharedDataSnapshots.ready.add(key);
-                applyLiveSharedDataSnapshots(generation);
-            }, error => {
-                console.warn(`تعذر الاشتراك الفوري في ${key}؛ سيستمر الفحص الدوري.`, error);
-                stopLiveSharedDataSync();
-                refreshSharedDataFromServer(true);
-            });
-            liveSharedDataUnsubscribers.push(unsubscribe);
+        const client = liveSharedDataClient;
+        const publish = (key, value, ready = true) => {
+            if (generation !== liveSharedDataGeneration) return;
+            if (!ready) { liveSharedDataSnapshots.ready.delete(key); updateSyncStatus(); return; }
+            liveSharedDataSnapshots[key] = value;
+            liveSharedDataSnapshots.ready.add(key);
+            liveSharedDataSnapshots.dirty.add(key);
+            scheduleLiveSharedDataApply(generation);
         };
-
-        subscribe('products', convex.anyApi.products.getProducts, { limit: 5000 });
-        subscribe('deletedProducts', convex.anyApi.products.getDeletedProducts, { limit: 5000 });
-        subscribe('categories', convex.anyApi.categories.getCategories, { limit: 5000 });
-        subscribe('invoices', convex.anyApi.invoices.getInvoices, { limit: 5000 });
-        subscribe('customers', convex.anyApi.customers.getCustomers, { limit: 5000 });
-        subscribe('payments', convex.anyApi.payments.getPayments, { limit: 5000 });
+        const subscribeWithRetry = (keys, open) => {
+            let close = null, retryTimer = null, stopped = false;
+            const retry = error => {
+                if (stopped || generation !== liveSharedDataGeneration || retryTimer !== null) return;
+                console.warn(`تعذر الاشتراك في ${keys.join(',')}.`, error);
+                keys.forEach(key => publish(key, null, false));
+                retryTimer = setTimeout(() => {
+                    retryTimer = null;
+                    if (stopped || generation !== liveSharedDataGeneration || !navigator.onLine) return;
+                    close?.();
+                    start();
+                }, 10000);
+            };
+            const start = () => { try { close = open(retry); } catch (error) { retry(error); } };
+            start();
+            liveSharedDataUnsubscribers.push(() => { stopped = true; clearTimeout(retryTimer); close?.(); });
+        };
+        for (const table of ['products', 'categories', 'invoices', 'customers', 'payments']) {
+            const keys = table === 'products' ? ['products', 'deletedProducts'] : [table];
+            subscribeWithRetry(keys, onError => subscribeSharedTable(client, table, generation, records => {
+                if (!records) keys.forEach(key => publish(key, null, false));
+                else if (table === 'products') {
+                    publish('products', records.filter(product => !product.isDeleted));
+                    publish('deletedProducts', records.filter(product => product.isDeleted));
+                } else publish(table, records);
+            }, onError));
+        }
+        const subscribe = (key, query, args) => subscribeWithRetry([key], onError => client.onUpdate(query, args, value => publish(key, value), onError));
         subscribe('productOrder', convex.anyApi.productOrder.getProductOrder, { key: 'pos-product-order' });
         subscribe('appSettings', convex.anyApi.settings.getProductsAdminSettings, {});
+        updateSyncStatus();
         return true;
     } catch (error) {
         console.warn('تعذر تشغيل مزامنة Convex الفورية؛ سيستمر الفحص الدوري.', error);
@@ -1182,6 +1368,8 @@ function startLiveSharedDataSync() {
 function stopLiveSharedDataSync() {
     liveSharedDataGeneration += 1;
     liveSharedDataApplyRequested = false;
+    clearTimeout(liveSharedDataApplyTimer);
+    liveSharedDataApplyTimer = null;
     liveSharedDataUnsubscribers.forEach(unsubscribe => {
         try { unsubscribe(); } catch (error) { console.warn('تعذر إيقاف اشتراك Convex.', error); }
     });
@@ -1192,12 +1380,14 @@ function stopLiveSharedDataSync() {
         client.close().catch(error => console.warn('تعذر إغلاق اتصال Convex الفوري.', error));
     }
     liveSharedDataSnapshots = createEmptyLiveSharedDataSnapshots();
+    updateSyncStatus();
 }
 
 // قاعدة بيانات تتضمن الفئات الآن
 let db = {
     products: [],
     customers: [],
+    customerAliases: {},
     cart: [],
     invoices: [],
     payments: [],
@@ -1205,6 +1395,7 @@ let db = {
     posProductOrder: [],
     posProductOrderUpdatedAt: 0
 };
+let localDatabaseReady = false;
 
 // استرجاع البيانات من التخزين المحلي (التحديث لاستخدام IndexedDB مع دعم نقل القديم)
 async function loadAppDatabase() {
@@ -1218,6 +1409,7 @@ async function loadAppDatabase() {
 
         let customersNeedMetadata = false;
         if(savedDb) {
+            db.customerAliases = savedDb.customerAliases && typeof savedDb.customerAliases === 'object' ? savedDb.customerAliases : {};
             const savedCustomers = Array.isArray(savedDb.customers) ? savedDb.customers : [];
             customersNeedMetadata = savedCustomers.some(customer =>
                 !customer.localId || !customer.nameKey || typeof customer.updatedAt !== 'number'
@@ -1268,7 +1460,9 @@ async function loadAppDatabase() {
     // التشغيل المبدئي للواجهة بعد اكتمال تحميل البيانات
     renderCategories(); renderProducts(); renderCustomers(); renderSettlementsTab(); updateCartCustomerSelect(); updateCartUI();
     initializeSaleGridColumns();
-    initializeCartRepresentativeName();
+    // Remove the former per-device default; invoices retain their own representative.
+    try { localStorage.removeItem('pos_representative_name'); } catch {}
+    resetCartRepresentativeName();
     const draftInvoice = findInvoiceForEdit(editingInvoiceId);
     if (draftInvoice) loadInvoiceEditFields(draftInvoice);
 }
@@ -1289,7 +1483,6 @@ function saveLocal() {
 
 let activeCategoryFilter = 'الكل'; // متغير لتتبع الفئة المحددة
 let editingInvoiceId = null; // المعرّف الثابت للفاتورة قيد التعديل
-const CART_REPRESENTATIVE_NAME_KEY = 'pos_representative_name';
 const SALE_GRID_COLUMNS_STORAGE_KEY = 'pos_sale_grid_columns';
 
 function getDefaultSaleGridColumns() {
@@ -1357,14 +1550,15 @@ function switchTab(tabId, navElement) {
 function updateTabScrollRail(tabOrId) {
     const tab = typeof tabOrId === 'string' ? document.getElementById(tabOrId) : tabOrId;
     if (!tab) return;
-    const rail = tab.querySelector('.tab-scroll-rail');
+    const rail = tab.querySelector(':scope > .tab-scroll-rail') ||
+        (tab.id === 'settlementCustomerResults' ? tab.parentElement?.querySelector('.tab-scroll-rail') : null);
     const thumb = rail?.querySelector('.tab-scroll-thumb');
     if (!rail || !thumb) return;
     const maximumScroll = Math.max(0, tab.scrollHeight - tab.clientHeight);
     rail.classList.toggle('tab-scroll-rail-hidden', maximumScroll <= 1);
     if (maximumScroll <= 1) return;
     const railHeight = rail.clientHeight;
-    const thumbHeight = Math.max(58, Math.round(railHeight * (tab.clientHeight / tab.scrollHeight)));
+    const thumbHeight = Math.min(railHeight, Math.max(58, Math.round(railHeight * (tab.clientHeight / tab.scrollHeight))));
     const maximumThumbTop = Math.max(0, railHeight - thumbHeight);
     const thumbTop = maximumThumbTop * (tab.scrollTop / maximumScroll);
     thumb.style.height = `${thumbHeight}px`;
@@ -1416,6 +1610,7 @@ function initializeTabScrollRails() {
     });
     window.addEventListener('resize', () => {
         document.querySelectorAll('.tab-content.active').forEach(updateTabScrollRail);
+        updateTabScrollRail('settlementCustomerResults');
     });
     requestAnimationFrame(() => {
         document.querySelectorAll('.tab-content.active').forEach(updateTabScrollRail);
@@ -2046,7 +2241,10 @@ document.addEventListener('touchmove', e => {
 }, {passive: false});
 document.addEventListener('touchend', endDrag);
 
+let productEditBase = null;
+
 function openAddProductModal() {
+    productEditBase = null;
     productImageUploadSequence++;
     clearProductImagePreviewObjectUrl();
     currentUploadImage = null;
@@ -2083,6 +2281,8 @@ function openEditProduct(id) {
     selectedProductImageFile = null;
     document.getElementById('imageZoomContainer').style.display = 'none';
     let p = db.products.find(x => x.id == id);
+    if (!p) return;
+    productEditBase = JSON.parse(JSON.stringify(p));
     document.getElementById('productModalTitle').innerText = 'تعديل منتج';
     document.getElementById('editProdId').value = p.id;
     document.getElementById('newProdName').value = p.name;
@@ -2132,6 +2332,7 @@ async function saveProduct() {
     
     if(editId) {
         let p = db.products.find(x => x.id == editId);
+        if (!p) { customAlert('المنتج لم يعد موجوداً بعد المزامنة.'); return; }
         const previousProduct = JSON.parse(JSON.stringify(p));
         const previousCartItem = db.cart.find(x => x.id == editId);
         const previousCartItemData = previousCartItem ? JSON.parse(JSON.stringify(previousCartItem)) : null;
@@ -2152,13 +2353,23 @@ async function saveProduct() {
         p.isDeleted = false;
         p.updatedAt = Date.now();
         delete p.img;
+        const fields = ['name','price','category','allowHalfCarton','imageUrl','imageId','storageId','thumbUrl','mediumUrl','deleteUrl','imageScale','imagePanX','imagePanY'];
+        const before = normalizeProductForConvex(productEditBase?.localId === p.localId ? productEditBase : previousProduct);
+        const after = normalizeProductForConvex(p);
+        const changedFields = fields.filter(field => before[field] !== after[field]);
+        const imageFields = ['imageUrl','imageId','storageId','thumbUrl','mediumUrl','deleteUrl','imageScale','imagePanX','imagePanY'];
+        if (changedFields.some(field => imageFields.includes(field))) imageFields.forEach(field => { if (!changedFields.includes(field)) changedFields.push(field); });
+        fields.filter(field => !changedFields.includes(field)).forEach(field => {
+            if (Object.prototype.hasOwnProperty.call(previousProduct, field)) p[field] = previousProduct[field];
+            else delete p[field];
+        });
         
         let c = db.cart.find(x => x.id == editId);
         if(c) {
-            c.name = name;
-            c.price = price;
-            c.allowHalfCarton = allowHalfCarton;
-            if (!allowHalfCarton) {
+            c.name = p.name;
+            c.price = p.price;
+            c.allowHalfCarton = p.allowHalfCarton;
+            if (!p.allowHalfCarton) {
                 c.halfDecrementEnabled = false;
                 c.isHalfCarton = false;
             }
@@ -2166,7 +2377,7 @@ async function saveProduct() {
         }
 
         try {
-            await saveProductAndQueueOperation(p, 'update');
+            await saveProductAndQueueOperation(p, 'update', changedFields);
             syncChangesIfOnline();
         } catch (error) {
             Object.assign(p, previousProduct);
@@ -2259,7 +2470,7 @@ async function toggleProductLock(id) {
         p.localId = p.localId || createLocalId('product');
         p.isHidden = !p.isHidden;
         p.updatedAt = Date.now();
-        await saveProductAndQueueOperation(p, 'update');
+        await saveProductAndQueueOperation(p, 'update', ['isHidden']);
         syncChangesIfOnline();
         renderProducts();
     }
@@ -2685,7 +2896,7 @@ function refreshProductCartActions() {
 function invoiceBelongsToCustomer(invoice, customer) {
     if (!invoice || !customer) return false;
     if (invoice.customerLocalId && customer.localId) {
-        return String(invoice.customerLocalId) === String(customer.localId);
+        return canonicalCustomerId(invoice.customerLocalId) === canonicalCustomerId(customer.localId);
     }
     return normalizeCustomerNameKey(invoice.customer) === normalizeCustomerNameKey(customer.name);
 }
@@ -2693,7 +2904,7 @@ function invoiceBelongsToCustomer(invoice, customer) {
 function paymentBelongsToCustomer(payment, customer) {
     if (!payment || !customer) return false;
     if (payment.customerLocalId && customer.localId) {
-        return String(payment.customerLocalId) === String(customer.localId);
+        return canonicalCustomerId(payment.customerLocalId) === canonicalCustomerId(customer.localId);
     }
     return normalizeCustomerNameKey(payment.customerName) === normalizeCustomerNameKey(customer.name);
 }
@@ -2732,7 +2943,7 @@ function getDebtAdjustmentForTargetOutstanding(customer, targetAmount) {
 function linkInvoicesToCustomer(customer, previousCustomerName) {
     const previousNameKey = normalizeCustomerNameKey(previousCustomerName);
     const relatedInvoices = db.invoices.filter(invoice =>
-        (invoice.customerLocalId && invoice.customerLocalId === customer.localId) ||
+        (invoice.customerLocalId && canonicalCustomerId(invoice.customerLocalId) === canonicalCustomerId(customer.localId)) ||
         (!invoice.customerLocalId && normalizeCustomerNameKey(invoice.customer) === previousNameKey)
     );
     relatedInvoices.forEach(invoice => {
@@ -2939,16 +3150,17 @@ function renderCustomers() {
 }
 
 let selectedSettlementCustomerId = null;
+let settlementListScrollTop = 0;
 
 function findSettlementCustomer() {
-    return db.customers.find(customer => String(customer.localId) === String(selectedSettlementCustomerId)) || null;
+    return db.customers.find(customer => canonicalCustomerId(customer.localId) === canonicalCustomerId(selectedSettlementCustomerId)) || null;
 }
 
 function renderSettlementsTab() {
     const results = document.getElementById('settlementCustomerResults');
     const workspace = document.getElementById('settlementWorkspace');
     if (!results || !workspace) return;
-    renderSettlementCustomers();
+    if (!findSettlementCustomer()) renderSettlementCustomers();
     renderSettlementWorkspace();
 }
 
@@ -2957,11 +3169,14 @@ function renderSettlementCustomers() {
     const search = document.getElementById('settlementCustomerSearch');
     if (!results) return;
     const query = normalizeCustomerSearchText(search ? search.value : '');
+    const queryChanged = results.dataset.searchQuery !== query;
+    results.dataset.searchQuery = query;
     const matches = [...db.customers]
         .filter(customer => !query || normalizeCustomerSearchText(customer.name).includes(query))
         .sort((first, second) => String(first.name).localeCompare(String(second.name), 'ar'));
     if (!matches.length) {
         results.innerHTML = '<span style="color:var(--text-muted); padding:8px;">لا يوجد زبون مطابق.</span>';
+        requestAnimationFrame(() => updateTabScrollRail(results));
         return;
     }
     results.innerHTML = matches.map(customer => `
@@ -2969,16 +3184,33 @@ function renderSettlementCustomers() {
             onclick="selectSettlementCustomer('${customer.localId}')">
             <i class="fas fa-user"></i> ${escapeInvoiceHtml(customer.name)}
         </button>`).join('');
+    if (queryChanged) results.scrollTop = 0;
+    requestAnimationFrame(() => updateTabScrollRail(results));
 }
 
 function selectSettlementCustomer(customerLocalId) {
+    if (!db.customers.some(customer => String(customer.localId) === String(customerLocalId))) return;
+    settlementListScrollTop = document.getElementById('settlementCustomerResults')?.scrollTop || 0;
     selectedSettlementCustomerId = String(customerLocalId);
-    renderSettlementCustomers();
+    document.getElementById('settlementCustomerSearch')?.blur();
     renderSettlementWorkspace();
+    window.scrollTo(0, 0);
+}
+
+function returnToSettlementCustomers() {
+    selectedSettlementCustomerId = null;
+    renderSettlementsTab();
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => {
+        const results = document.getElementById('settlementCustomerResults');
+        if (!results || selectedSettlementCustomerId !== null) return;
+        results.scrollTop = settlementListScrollTop;
+        updateTabScrollRail(results);
+    });
 }
 
 function requestCustomerDebtEdit(customerLocalId) {
-    const customer = db.customers.find(item => String(item.localId) === String(customerLocalId));
+    const customer = db.customers.find(item => canonicalCustomerId(item.localId) === canonicalCustomerId(customerLocalId));
     if (!customer) {
         customAlert('اختر زبوناً أولاً.');
         return;
@@ -3003,7 +3235,7 @@ function requestCustomerDebtEdit(customerLocalId) {
                 updatedAt: Date.now()
             }));
             try {
-                await saveAppDataAndQueueOperation('customer', customer.id, 'update', customer);
+                await saveAppDataAndQueueOperation('customer', customer.id, 'update', { ...customer, syncChangeKind: 'debt' });
                 syncChangesIfOnline();
             } catch (error) {
                 Object.assign(customer, previousCustomer);
@@ -3040,7 +3272,14 @@ function renderSettlementWorkspace() {
     const workspace = document.getElementById('settlementWorkspace');
     if (!workspace) return;
     const customer = findSettlementCustomer();
+    const customerList = document.getElementById('settlementCustomerList');
+    if (customerList) customerList.hidden = Boolean(customer);
     if (!customer) {
+        if (selectedSettlementCustomerId !== null) {
+            selectedSettlementCustomerId = null;
+            renderSettlementCustomers();
+        }
+        requestAnimationFrame(() => updateTabScrollRail('settlementCustomerResults'));
         workspace.innerHTML = '<div class="settlement-empty-state"><i class="fas fa-hand-holding-dollar"></i><p>اختر زبوناً لعرض الدين والتسديدات.</p></div>';
         return;
     }
@@ -3060,6 +3299,7 @@ function renderSettlementWorkspace() {
             </div>
         </div>`).join('') : '<div class="settlement-empty-state" style="min-height:120px;"><i class="fas fa-receipt" style="font-size:35px;"></i><p>لا توجد تسديدات لهذا الزبون.</p></div>';
     workspace.innerHTML = `
+        <button class="btn-3d btn-blue settlement-back-button" type="button" onclick="returnToSettlementCustomers()"><i class="fas fa-arrow-right"></i> رجوع إلى أسماء الزبائن</button>
         <h2 class="settlement-customer-title"><i class="fas fa-user-check"></i> ${escapeInvoiceHtml(customer.name)}</h2>
         <div class="settlement-debt-row">
             <div class="settlement-debt-card">
@@ -3403,6 +3643,7 @@ function roundCartQuantity(quantity) {
 function addToCart(productId) {
     let product = db.products.find(p => p.id == productId);
     if (!product) return;
+    if (db.cart.length === 0 && !editingInvoiceId) resetCartRepresentativeName();
     let existing = db.cart.find(c => c.id == productId);
     if(existing) {
         existing.allowHalfCarton = product.allowHalfCarton === true;
@@ -3535,7 +3776,7 @@ function cancelEditInvoice() {
     db.cart = [];
     document.getElementById('cart-customer-input').value = '';
     clearCustomerNameWarning();
-    initializeCartRepresentativeName(true);
+    resetCartRepresentativeName();
     
     // Reset payment button
     document.querySelectorAll('.payment-btn').forEach(b => { 
@@ -3564,25 +3805,8 @@ function clearCustomerNameWarning() {
     updateCartSaveReadiness();
 }
 
-function getSavedRepresentativeName() {
-    try {
-        return normalizeRepresentativeName(localStorage.getItem(CART_REPRESENTATIVE_NAME_KEY));
-    } catch (error) {
-        console.warn('تعذر قراءة اسم المندوب المحفوظ.', error);
-        return '';
-    }
-}
-
 function normalizeRepresentativeName(value) {
     return String(value || '').trim().replace(/\s+/g, ' ');
-}
-
-function saveRepresentativeName(name) {
-    try {
-        localStorage.setItem(CART_REPRESENTATIVE_NAME_KEY, normalizeRepresentativeName(name));
-    } catch (error) {
-        console.warn('تعذر حفظ اسم المندوب على هذا الجهاز.', error);
-    }
 }
 
 function invoiceRepresentativeNameChanged(invoice, representativeName) {
@@ -3599,10 +3823,11 @@ function requestInvoiceRepresentativeChangeAuthorization(onAuthorized) {
     }, { type: 'password', inputMode: 'numeric', maxLength: 6 });
 }
 
-function initializeCartRepresentativeName(forceSavedName = false) {
+function resetCartRepresentativeName() {
     const input = document.getElementById('cart-representative-input');
     if (!input) return;
-    if (forceSavedName || !input.value.trim()) input.value = getSavedRepresentativeName();
+    input.value = '';
+    document.getElementById('cart-representative-group')?.classList.remove('representative-name-missing');
     clearRepresentativeNameWarning();
 }
 
@@ -3745,7 +3970,7 @@ async function saveOrderAndShowDetails(options = {}) {
     }
 
     updateCartUI();
-    saveRepresentativeName(representativeName);
+    resetCartRepresentativeName();
     document.getElementById('cart-customer-input').value = '';
     clearCustomerNameWarning();
     closeModal('cartModal');
@@ -3867,6 +4092,7 @@ function buildInvoiceSheetHtml(order) {
     const customer = getInvoicePdfCustomer(order);
     const address = escapeInvoiceHtml(customer?.address);
     const phone = escapeInvoiceHtml(customer?.phone);
+    const representative = escapeInvoiceHtml(order.representativeName);
     return `
         <main class="invoice-sheet" id="invoiceShareSource">
             <div class="header-info">
@@ -3877,7 +4103,11 @@ function buildInvoiceSheetHtml(order) {
             </div>
             <hr>
             <h2>فاتورة مبيعات</h2>
-            <div class="invoice-meta"><div><strong>رقم الفاتورة:</strong> ${escapeInvoiceHtml(order.id)}</div><div><strong>التاريخ:</strong> ${escapeInvoiceHtml(order.date)} - ${escapeInvoiceHtml(order.time)}</div></div>
+            <div class="invoice-meta${representative ? ' invoice-meta-with-representative' : ''}">
+                <div><strong>رقم الفاتورة:</strong> ${escapeInvoiceHtml(order.id)}</div>
+                ${representative ? `<div class="invoice-meta-representative"><strong>المندوب:</strong> <span dir="auto">${representative}</span></div>` : ''}
+                <div><strong>التاريخ:</strong> ${escapeInvoiceHtml(order.date)} - ${escapeInvoiceHtml(order.time)}</div>
+            </div>
             <div class="invoice-customer">
                 <div><strong>العميل:</strong> ${escapeInvoiceHtml(order.customer)}</div>
                 ${address ? `<div class="invoice-customer-details"><strong>عنوان الزبون:</strong> ${address}</div>` : ''}
@@ -3914,6 +4144,9 @@ function buildInvoicePreviewHtml(order) {
             hr{border:0; border-top:2px dashed #ddd; margin:20px 0;}
             h2{text-align:center;}
             .invoice-meta{display:flex; justify-content:space-between; gap:12px; margin-top:10px;}
+            .invoice-meta-with-representative{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr); align-items:start; overflow-wrap:anywhere;}
+            .invoice-meta-with-representative > :last-child{text-align:left;}
+            .invoice-meta-representative{text-align:center;}
             .invoice-customer{margin-top:10px; overflow-wrap:anywhere;}
             .invoice-customer-details{margin-top:5px;}
             table{width:100%; border-collapse:collapse; margin-top:20px; text-align:center; table-layout:auto;}
@@ -3929,6 +4162,7 @@ function buildInvoicePreviewHtml(order) {
             .invoice-status{margin-top:0;}
             @media(max-width:520px){body{padding:4px;}.preview-actions{padding:6px; gap:6px;}.preview-actions button{font-size:14px; padding:11px 6px;}.invoice-sheet{padding:12px 8px;}.header-info h1{font-size:20px;}.invoice-meta{font-size:12px;}.invoice-sheet table{font-size:12px;}th,td{padding:6px 3px;}}
             @media print{body{padding:0; background:#fff;}.preview-actions{display:none;}.invoice-sheet{max-width:none; padding:0;}}
+            @media screen and (max-width:520px){.invoice-meta-with-representative{grid-template-columns:minmax(0,1fr) minmax(0,1fr);}.invoice-meta-with-representative > :last-child{grid-column:2;grid-row:1;}.invoice-meta-representative{grid-column:1/-1;grid-row:2;}}
         </style>
     </head>
     <body>
@@ -4165,7 +4399,7 @@ function loadInvoiceEditFields(inv) {
     document.getElementById('cart-customer-input').value = inv.customer;
     clearCustomerNameWarning();
     const representativeInput = document.getElementById('cart-representative-input');
-    if (representativeInput) representativeInput.value = inv.representativeName || getSavedRepresentativeName();
+    if (representativeInput) representativeInput.value = inv.representativeName || '';
     clearRepresentativeNameWarning();
 
     document.querySelectorAll('.payment-btn').forEach(button => {
@@ -4372,10 +4606,12 @@ async function applyAppUpdate() {
 // Keep shared additions/deletions responsive across devices while the app is open.
 // One minute avoids the long delays caused by mobile browsers throttling background timers.
 const SHARED_DATA_REFRESH_INTERVAL_MS = 60 * 1000;
+const SHARED_DATA_REPAIR_INTERVAL_MS = 10 * 60 * 1000;
 let sharedDataRefreshInProgress = false;
 let lastSharedDataRefreshAt = 0;
+let lastFullSharedDataRefreshAt = 0;
 async function refreshSharedDataFromServer(force = false) {
-    if (!navigator.onLine || sharedDataRefreshInProgress || liveSharedDataApplyInProgress) return;
+    if (!localDatabaseReady || !navigator.onLine || sharedDataRefreshInProgress || liveSharedDataApplyInProgress) return;
     if (!force && lastSharedDataRefreshAt && Date.now() - lastSharedDataRefreshAt < SHARED_DATA_REFRESH_INTERVAL_MS) return;
     sharedDataRefreshInProgress = true;
     try {
@@ -4383,6 +4619,7 @@ async function refreshSharedDataFromServer(force = false) {
         const downloaded = await downloadCatalogFromConvex();
         if (downloaded) {
             lastSharedDataRefreshAt = Date.now();
+            lastFullSharedDataRefreshAt = Date.now();
             renderSharedDataViews();
         }
     } finally {
@@ -4396,9 +4633,11 @@ async function refreshSharedDataFromServer(force = false) {
 
 // التشغيل المبدئي
 loadAppDatabase().then(() => {
+    localDatabaseReady = true;
     document.getElementById('currentAppVersion').textContent = `v${APP_VERSION}`;
-    if (navigator.onLine) lastSharedDataRefreshAt = Date.now();
+    if (navigator.onLine) lastSharedDataRefreshAt = lastFullSharedDataRefreshAt = Date.now();
     startLiveSharedDataSync();
+    updateSyncStatus();
     checkForAppUpdate(true);
 });
 
@@ -4411,18 +4650,36 @@ window.addEventListener('online', async () => {
 window.addEventListener('offline', stopLiveSharedDataSync);
 
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || !navigator.onLine) return;
-    refreshSharedDataFromServer(true);
+    if (!localDatabaseReady || document.visibilityState !== 'visible' || !navigator.onLine) return;
+    startLiveSharedDataSync();
+    syncChangesIfOnline();
+    if (!liveSharedDataIsReady() || !liveSharedDataClient?.connectionState?.()?.isWebSocketConnected) refreshSharedDataFromServer(true);
     checkForAppUpdate(true);
 });
 
 window.addEventListener('pageshow', () => {
-    if (navigator.onLine) refreshSharedDataFromServer(true);
+    if (navigator.onLine) {
+        startLiveSharedDataSync();
+        if (!liveSharedDataIsReady()) refreshSharedDataFromServer(true);
+    }
 });
 
 setInterval(() => {
-    if (document.visibilityState === 'visible' && navigator.onLine) refreshSharedDataFromServer();
+    if (!localDatabaseReady || document.visibilityState !== 'visible' || !navigator.onLine) return;
+    startLiveSharedDataSync();
+    const liveReady = liveSharedDataIsReady() && liveSharedDataClient?.connectionState?.()?.isWebSocketConnected;
+    if (!liveReady || Date.now() - lastFullSharedDataRefreshAt >= SHARED_DATA_REPAIR_INTERVAL_MS) {
+        refreshSharedDataFromServer(true);
+    }
 }, SHARED_DATA_REFRESH_INTERVAL_MS);
+
+// Retrying uploads is independent of successful reads or live traffic.
+setInterval(() => {
+    if (!localDatabaseReady || document.visibilityState !== 'visible' || !navigator.onLine) return;
+    if (!syncQueueInProgress) syncPendingChangesToConvex();
+    if (liveSharedDataSnapshots.dirty.size) scheduleLiveSharedDataApply();
+    updateSyncStatus();
+}, 15000);
 
 setInterval(() => {
     if (document.visibilityState === 'visible' && navigator.onLine) checkForAppUpdate(true);

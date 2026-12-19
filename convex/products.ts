@@ -23,8 +23,8 @@ export const createProduct = mutation({
 });
 
 export const updateProduct = mutation({
-  args: productArgs.fields,
-  handler: async (ctx, args) => {
+  args: { ...productArgs.fields, changedFields: v.optional(v.array(v.union(v.literal("name"),v.literal("price"),v.literal("category"),v.literal("allowHalfCarton"),v.literal("isHidden"),v.literal("imageUrl"),v.literal("imageId"),v.literal("storageId"),v.literal("thumbUrl"),v.literal("mediumUrl"),v.literal("deleteUrl"),v.literal("imageScale"),v.literal("imagePanX"),v.literal("imagePanY")))) },
+  handler: async (ctx, { changedFields, ...args }) => {
     const existing = await ctx.db.query("products")
       .withIndex("by_localId", q => q.eq("localId", args.localId)).unique();
     if (!existing) throw new Error("Product not found");
@@ -35,18 +35,20 @@ export const updateProduct = mutation({
       Number(existing.updatedAt ?? 0) + 1,
       Number(args.updatedAt ?? 0),
     );
-    await ctx.db.replace(existing._id, {
-      ...args,
-      updatedAt,
-    });
-    if (previousStorageId && previousStorageId !== args.storageId) {
+    if (changedFields) {
+      const patch: Partial<typeof args> = {};
+      for (const field of changedFields) Object.assign(patch, { [field]: args[field] });
+      await ctx.db.patch(existing._id, { ...patch, updatedAt });
+    } else await ctx.db.replace(existing._id, { ...args, updatedAt });
+    const nextStorageId = !changedFields || changedFields.includes("storageId") ? args.storageId : previousStorageId;
+    if (previousStorageId && previousStorageId !== nextStorageId) {
       const otherProduct = await ctx.db.query("products")
         .filter(q => q.eq(q.field("storageId"), previousStorageId)).first();
       const invoices = await ctx.db.query("invoices").take(5000);
       const usedByInvoice = invoices.some(invoice =>
         invoice.items.some(item => item.storageId === previousStorageId)
       );
-      if (!otherProduct && !usedByInvoice && await ctx.db.system.get(previousStorageId)) {
+      if (!otherProduct && invoices.length < 5000 && !usedByInvoice && await ctx.db.system.get(previousStorageId)) {
         await ctx.storage.delete(previousStorageId);
       }
     }

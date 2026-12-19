@@ -183,10 +183,16 @@ body.admin-product-reordering #tab-products { scroll-behavior:auto; overflow-anc
 .settlement-search-box { display:grid; gap:8px; margin-bottom:12px; }
 .settlement-search-box label { font-size:14px; font-weight:800; color:var(--text-light); }
 .settlement-search-box input { width:100%; padding:13px 16px; border:2px solid var(--primary-green); border-radius:16px; outline:0; background:var(--input-bg); color:var(--text-light); font-size:16px; }
-.settlement-customer-results { display:flex; gap:8px; overflow-x:auto; padding:3px 1px 12px; scrollbar-width:thin; }
-.settlement-customer-chip { flex:0 0 auto; max-width:220px; padding:9px 13px; border:1px solid var(--border-color); border-radius:12px; background:var(--card-bg); color:var(--text-light); font-weight:800; cursor:pointer; box-shadow:0 3px 0 var(--border-color); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.settlement-customer-picker { position:relative; margin-bottom:12px; }
+.settlement-customer-results { display:flex; flex-direction:column; gap:8px; max-height:min(34vh,340px); overflow-y:auto; overflow-x:hidden; padding:3px 28px 8px 2px; scrollbar-width:none; overscroll-behavior:contain; }
+.settlement-customer-results::-webkit-scrollbar { display:none; }
+.settlement-customer-picker > .tab-scroll-rail { position:absolute; top:3px; right:3px; bottom:8px; z-index:2; }
+.settlement-customer-picker > .tab-scroll-rail:not(.tab-scroll-rail-hidden) { display:block; }
+.settlement-customer-chip { flex:0 0 auto; width:100%; min-height:44px; padding:9px 13px; border:1px solid var(--border-color); border-radius:12px; background:var(--card-bg); color:var(--text-light); font-weight:800; cursor:pointer; box-shadow:0 3px 0 var(--border-color); white-space:normal; overflow-wrap:anywhere; text-align:right; }
 .settlement-customer-chip.active { color:#061306; background:var(--primary-green); border-color:var(--green-shadow); box-shadow:0 3px 0 var(--green-shadow); }
 .settlement-workspace { min-height:220px; }
+#settlementCustomerList[hidden] { display:none; }
+.settlement-back-button { margin-bottom:16px; min-height:44px; }
 .settlement-empty-state { min-height:220px; display:grid; place-content:center; justify-items:center; gap:10px; color:var(--text-muted); text-align:center; }
 .settlement-empty-state i { font-size:48px; color:var(--primary-green); }
 .settlement-customer-title { margin:3px 0 12px; color:var(--text-light); overflow-wrap:anywhere; }
