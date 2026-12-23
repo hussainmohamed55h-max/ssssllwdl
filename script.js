@@ -1,5 +1,5 @@
 // إعداد قاعدة البيانات IndexedDB ذات المساحة المفتوحة
-const APP_VERSION = '6.10.1';
+const APP_VERSION = '6.10.2';
 const IDB_NAME = 'POSAppDB_AbuAmir';
 const IDB_STORE = 'appStorage';
 const IDB_PRODUCTS_STORE = 'products';
@@ -2781,6 +2781,18 @@ function filterSaleProducts(value) {
     renderProducts();
 }
 
+let productMotionObserver = null;
+
+function observeVisibleProductMotion(grid) {
+    if (productMotionObserver) productMotionObserver.disconnect();
+    if (!grid || typeof IntersectionObserver !== 'function') return;
+    productMotionObserver = new IntersectionObserver(entries => {
+        entries.forEach(entry => entry.target.classList.toggle('pos-motion-visible', entry.isIntersecting));
+    }, { rootMargin: '100px', threshold: 0 });
+    document.documentElement.classList.add('pos-viewport-motion');
+    grid.querySelectorAll('.pos-product-card').forEach(card => productMotionObserver.observe(card));
+}
+
 function renderProducts() {
     if (adminProductDragState) {
         adminProductDragState.needsRender = true;
@@ -2812,6 +2824,7 @@ function renderProducts() {
 
     if(db.products.length === 0) {
         posGrid.innerHTML = '<p style="grid-column: 1 / -1; text-align: center; color: var(--text-muted);">لا توجد منتجات حالياً.</p>';
+        observeVisibleProductMotion(posGrid);
         adminGrid.innerHTML = '<p style="grid-column: span 3; text-align: center; color: var(--text-muted);">لا توجد منتجات حالياً.</p>';
         return;
     }
@@ -2867,6 +2880,7 @@ function renderProducts() {
 
         posGridHtml += `
             <div class="card pos-product-card" data-product-id="${p.id}">
+                <svg class="pos-card-outline" aria-hidden="true" focusable="false"><rect class="outline-gold" x="0" y="0" width="100%" height="100%" rx="15" fill="none"/><rect class="outline-black" x="0" y="0" width="100%" height="100%" rx="15" fill="none"/></svg>
                 <div class="pos-product-main">
                     <div class="pos-product-media">
                         <div class="product-image-frame"><img src="${getProductImageUrl(p)}" alt="صورة" loading="lazy" style="pointer-events:none;${getProductImageTransformStyle(p)}"></div>
@@ -2892,6 +2906,7 @@ function renderProducts() {
 
     posGrid.innerHTML = posGridHtml;
     applyProductOrderToSalesGrid();
+    observeVisibleProductMotion(posGrid);
     adminGrid.innerHTML = adminGridHtml;
     requestAnimationFrame(() => {
         updateTabScrollRail('tab-products');
