@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=6.10.2">
+    <link rel="stylesheet" href="style.css?v=6.10.3">
 </head>
 <body class="light-mode">
 
@@ -90,6 +90,13 @@
                 <button class="btn-3d btn-blue" onclick="triggerFlip(this, () => openModal('categoryModal'))"><i class="fas fa-folder-plus"></i> إدارة الفئات</button>
                 <button class="btn-3d btn-blue" onclick="triggerFlip(this, changeProductsAdminCode)"><i class="fas fa-key"></i> تغيير رمز المنتجات</button>
             </div>
+            <div class="customer-search-box">
+                <label for="adminProductSearchInput"><i class="fas fa-magnifying-glass"></i> بحث في المنتجات</label>
+                <div class="customer-search-row">
+                    <input type="search" id="adminProductSearchInput" placeholder="اكتب اسم المنتج من أول حرف..." autocomplete="off" oninput="filterAdminProducts()">
+                    <button type="button" class="btn-3d btn-blue" onclick="filterAdminProducts()"><i class="fas fa-magnifying-glass"></i> بحث</button>
+                </div>
+            </div>
             <div class="admin-products-heading">
                 <h3>المنتجات الحالية:</h3>
                 <div class="admin-products-summary" aria-label="ملخص المنتجات">
@@ -105,6 +112,7 @@
             </div>
             <div class="grid-3" id="admin-products-grid">
                 </div>
+            <p id="adminProductSearchEmpty" role="status" hidden style="text-align:center; color:var(--text-muted); margin:15px 0;">لا توجد منتجات مطابقة للبحث.</p>
             <div class="tab-scroll-rail" data-scroll-target="tab-products" aria-label="شريط نزول إدارة المنتجات">
                 <div class="tab-scroll-thumb"></div>
             </div>
@@ -482,6 +490,6 @@
     <script src="./vendor/convex.browser.bundle.js"></script>
     <script src="./vendor/html2canvas.min.js"></script>
     <script src="./convex-config.js"></script>
-    <script src="script.js?v=6.10.2"></script>
+    <script src="script.js?v=6.10.3"></script>
 </body>
 </html>
