@@ -47,7 +47,8 @@ body.light-mode .nav-item.active { background:rgba(255,255,255,.6); color:#10141
 
 .tab-content { display: none; padding: 20px; animation: fadeIn 0.3s; }
 .tab-content.active { display: block; }
-#tab-products.active { height:calc(100dvh - 105px); overflow-y:auto; overflow-x:hidden; padding-bottom:115px; direction:ltr; scroll-behavior:smooth; overscroll-behavior:contain; scrollbar-width:none; }
+#tab-products.active { height:100dvh; overflow-y:auto; overflow-x:hidden; padding-bottom:calc(95px + env(safe-area-inset-bottom, 0px)); direction:ltr; scroll-behavior:smooth; overscroll-behavior:contain; scrollbar-width:none; }
+body:has(#tab-products.active) { padding-bottom:0; }
 #tab-products > :not(.tab-scroll-rail) { direction:rtl; }
 #tab-products::-webkit-scrollbar { width:0; height:0; }
 .tab-scroll-rail { display:none; position:fixed; top:18px; right:3px; bottom:104px; width:18px; z-index:900; border:1px solid color-mix(in srgb,var(--primary-green) 58%,var(--border-color)); border-radius:14px; background:color-mix(in srgb,var(--input-bg) 88%,transparent); box-shadow:0 3px 12px rgba(0,0,0,.2); touch-action:none; direction:ltr !important; }
