@@ -90,7 +90,8 @@ body:has(#tab-products.active) { padding-bottom:0; }
 .pos-card-outline .outline-black { stroke:#171717; stroke-dasharray:70 70; animation:productOutlineTrace 9s linear infinite; }
 @keyframes productOutlineTrace { to { stroke-dashoffset:-140; } }
 @media (prefers-reduced-motion:reduce) { .pos-card-outline .outline-black { animation:none; } }
-.pos-product-card .product-image-frame img { will-change:auto; }
+.pos-product-card .product-image-frame img,
+.admin-product-card .product-image-frame img { will-change:auto; }
 .pos-viewport-motion .pos-product-card:not(.pos-motion-visible) .outline-black,
 .pos-viewport-motion .pos-product-card:not(.pos-motion-visible) .pos-product-media::after,
 .pos-viewport-motion .pos-product-card:not(.pos-motion-visible) .pos-product-price { animation-play-state:paused; }
